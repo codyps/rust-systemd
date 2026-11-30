@@ -48,6 +48,44 @@
 //! }
 //! ```
 
+//! # Owned reference limit
+//!
+//! By default, [`Bus`](crate::bus::Bus) and [`Message`](crate::bus::Message) share a limit
+//! of 1,048,576 owned references across all threads using this instance of
+//! the crate. An owned message reference can also hold a native bus reference.
+//! Fallible operations that acquire an owned reference return `EOVERFLOW`
+//! when the limit is reached. This includes processing a bus or making a
+//! synchronous call, which reserve room for a possible returned message.
+//! [`Clone::clone`] and [`ToOwned::to_owned`] panic at the limit.
+//!
+//! Dropping a handle releases capacity. Forgetting it keeps the reference charged.
+//! Borrow the native pointer with `as_ptr()`. To transfer ownership, use
+//! `into_raw()` and retain the returned token. If native code gives the
+//! reference back, call `unsafe { token.reclaim() }`. If native code releases
+//! it, call `unsafe { token.released() }` after that release completes.
+//! In the default configuration, dropping or forgetting the token keeps the reservation charged.
+//!
+//! ```no_run
+//! use systemd::bus::Bus;
+//! let bus = Bus::default_user()?;
+//! let (ptr, transfer) = bus.into_raw();
+//! unsafe {
+//!     libsystemd_sys::bus::sd_bus_unref(ptr);
+//!     transfer.released();
+//! }
+//! # Ok::<(), systemd::Error>(())
+//! ```
+//!
+//! By default, both owned types require a token for raw ownership transfer.
+//! Packagers can also enable [`foreign_types::ForeignType::into_ptr`] by compiling
+//! this crate with `--cfg rust_systemd_assume_checked_bus_refcounts`. This
+//! disables the Rust counter and its limit. The native library enforces overflow
+//! protection. Tracked transfers keep the same ownership contract. The packager
+//! must guarantee that every runtime libsystemd or libelogind preserves ownership
+//! or stops before overflow on every bus and message reference increment,
+//! including those performed internally and after a library replacement.
+//! See the [upstream fix](https://github.com/systemd/systemd/commit/454a9cab0ab7f6f76823aab48d1bfae60643b797).
+
 // Persistent issues:
 //
 //  - callbacks trigger allocation
@@ -69,7 +107,8 @@
 use crate::ffi_result_with_context as ffi_result;
 use crate::CStrArgument;
 use ffi::{c_char, c_int, c_void, pid_t};
-use foreign_types::{foreign_type, ForeignType, ForeignTypeRef};
+use foreign_types::ForeignTypeRef;
+use reference::{guarded_foreign_type, reference_limit_reached, ReferencePermit};
 use std::ffi::CStr;
 use std::fmt;
 use std::marker::PhantomData;
@@ -84,6 +123,7 @@ use super::usec_from_duration;
 use utf8_cstr::Utf8CStr;
 
 mod names;
+mod reference;
 pub mod types;
 pub use self::names::{BusNameBuf, InterfaceNameBuf, MemberNameBuf, ObjectPathBuf};
 mod vtable;
@@ -1170,13 +1210,17 @@ unsafe fn float_userdata_slot<F>(
     result.map(|_| ())
 }
 
-foreign_type! {
-    pub unsafe type Bus {
-        type CType = ffi::bus::sd_bus;
-        fn drop = ffi::bus::sd_bus_unref;
-        fn clone = ffi::bus::sd_bus_ref;
-    }
-}
+guarded_foreign_type!(
+    /// An owned D-Bus connection. Clones share the native connection.
+    ///
+    /// By default, cloning panics at the shared [owned reference limit](crate::bus#owned-reference-limit).
+    Bus,
+    BusRef,
+    BusTransfer,
+    ffi::bus::sd_bus,
+    ffi::bus::sd_bus_ref,
+    ffi::bus::sd_bus_unref
+);
 
 impl Bus {
     // TODO: consider renaming all these methods so we don't have this one named `default()`, which
@@ -1184,32 +1228,25 @@ impl Bus {
     #[allow(clippy::should_implement_trait)]
     #[inline]
     pub fn default() -> crate::Result<Bus> {
-        let mut b = MaybeUninit::uninit();
-        ffi_result(
-            unsafe { ffi::bus::sd_bus_default(b.as_mut_ptr()) },
-            "sd_bus_default",
-        )?;
-        Ok(unsafe { Bus::from_ptr(b.assume_init()) })
+        unsafe { Bus::acquire("sd_bus_default", |out| ffi::bus::sd_bus_default(out)) }
     }
 
     #[inline]
     pub fn default_user() -> crate::Result<Bus> {
-        let mut b = MaybeUninit::uninit();
-        ffi_result(
-            unsafe { ffi::bus::sd_bus_default_user(b.as_mut_ptr()) },
-            "sd_bus_default_user",
-        )?;
-        Ok(unsafe { Bus::from_ptr(b.assume_init()) })
+        unsafe {
+            Bus::acquire("sd_bus_default_user", |out| {
+                ffi::bus::sd_bus_default_user(out)
+            })
+        }
     }
 
     #[inline]
     pub fn default_system() -> super::Result<Bus> {
-        let mut b = MaybeUninit::uninit();
-        ffi_result(
-            unsafe { ffi::bus::sd_bus_default_system(b.as_mut_ptr()) },
-            "sd_bus_default_system",
-        )?;
-        Ok(unsafe { Bus::from_ptr(b.assume_init()) })
+        unsafe {
+            Bus::acquire("sd_bus_default_system", |out| {
+                ffi::bus::sd_bus_default_system(out)
+            })
+        }
     }
 
     /// Open a new, independent connection to the user or system bus.
@@ -1224,13 +1261,7 @@ impl Bus {
     /// [`sd_bus_open`]: https://www.freedesktop.org/software/systemd/man/latest/sd_bus_default.html
     #[inline]
     pub fn open() -> crate::Result<Bus> {
-        let mut bus = MaybeUninit::uninit();
-        // SAFETY: success initializes bus and transfers one owned reference.
-        ffi_result(
-            unsafe { ffi::bus::sd_bus_open(bus.as_mut_ptr()) },
-            "sd_bus_open",
-        )?;
-        Ok(unsafe { Bus::from_ptr(bus.assume_init()) })
+        unsafe { Bus::acquire("sd_bus_open", |out| ffi::bus::sd_bus_open(out)) }
     }
 
     /// Open a new, independent connection to the current user's bus.
@@ -1244,13 +1275,7 @@ impl Bus {
     /// [`sd_bus_open_user`]: https://www.freedesktop.org/software/systemd/man/latest/sd_bus_default.html
     #[inline]
     pub fn open_user() -> crate::Result<Bus> {
-        let mut bus = MaybeUninit::uninit();
-        // SAFETY: success initializes bus and transfers one owned reference.
-        ffi_result(
-            unsafe { ffi::bus::sd_bus_open_user(bus.as_mut_ptr()) },
-            "sd_bus_open_user",
-        )?;
-        Ok(unsafe { Bus::from_ptr(bus.assume_init()) })
+        unsafe { Bus::acquire("sd_bus_open_user", |out| ffi::bus::sd_bus_open_user(out)) }
     }
 
     /// Open a new, independent connection to the local system bus.
@@ -1277,13 +1302,11 @@ impl Bus {
     /// ```
     #[inline]
     pub fn open_system() -> crate::Result<Bus> {
-        let mut bus = MaybeUninit::uninit();
-        // SAFETY: success initializes bus and transfers one owned reference.
-        ffi_result(
-            unsafe { ffi::bus::sd_bus_open_system(bus.as_mut_ptr()) },
-            "sd_bus_open_system",
-        )?;
-        Ok(unsafe { Bus::from_ptr(bus.assume_init()) })
+        unsafe {
+            Bus::acquire("sd_bus_open_system", |out| {
+                ffi::bus::sd_bus_open_system(out)
+            })
+        }
     }
 
     /// Open an independent connection to a remote system bus over SSH.
@@ -1317,14 +1340,11 @@ impl Bus {
         let host = host
             .try_into_cstr()
             .map_err(|error| error.with_argument("host"))?;
-        let mut bus = MaybeUninit::uninit();
-        // SAFETY: host stays live throughout the call. Success initializes
-        // bus and transfers one owned reference to the returned connection.
-        ffi_result(
-            unsafe { ffi::bus::sd_bus_open_system_remote(bus.as_mut_ptr(), host.as_ptr()) },
-            "sd_bus_open_system_remote",
-        )?;
-        Ok(unsafe { Bus::from_ptr(bus.assume_init()) })
+        unsafe {
+            Bus::acquire("sd_bus_open_system_remote", |out| {
+                ffi::bus::sd_bus_open_system_remote(out, host.as_ptr())
+            })
+        }
     }
 
     /// Open a new, independent connection to a local machine's system bus.
@@ -1361,14 +1381,11 @@ impl Bus {
         let machine = machine
             .try_into_cstr()
             .map_err(|error| error.with_argument("machine"))?;
-        let mut bus = MaybeUninit::uninit();
-        // SAFETY: machine stays alive throughout the call. On success,
-        // libsystemd initializes bus and transfers one owned reference to us.
-        ffi_result(
-            unsafe { ffi::bus::sd_bus_open_system_machine(bus.as_mut_ptr(), machine.as_ptr()) },
-            "sd_bus_open_system_machine",
-        )?;
-        Ok(unsafe { Bus::from_ptr(bus.assume_init()) })
+        unsafe {
+            Bus::acquire("sd_bus_open_system_machine", |out| {
+                ffi::bus::sd_bus_open_system_machine(out, machine.as_ptr())
+            })
+        }
     }
 }
 
@@ -1508,6 +1525,7 @@ impl BusRef {
     /// [`sd_bus_process`]: https://www.freedesktop.org/software/systemd/man/sd_bus_process.html
     #[inline]
     pub fn process(&mut self) -> super::Result<Option<Option<Message>>> {
+        let permit = ReferencePermit::reserve("sd_bus_process")?;
         let mut b = MaybeUninit::uninit();
         let r = ffi_result(
             unsafe { ffi::bus::sd_bus_process(self.as_ptr(), b.as_mut_ptr()) },
@@ -1518,7 +1536,7 @@ impl BusRef {
             if b.is_null() {
                 Ok(Some(None))
             } else {
-                Ok(Some(Some(unsafe { Message::from_ptr(b) })))
+                Ok(Some(Some(unsafe { Message::from_reserved_ptr(b, permit) })))
             }
         } else {
             Ok(None)
@@ -1533,6 +1551,7 @@ impl BusRef {
         &mut self,
         max_priority: i64,
     ) -> super::Result<Option<Option<Message>>> {
+        let permit = ReferencePermit::reserve("sd_bus_process_priority")?;
         let mut b = MaybeUninit::uninit();
         let r = ffi_result(
             unsafe {
@@ -1545,7 +1564,7 @@ impl BusRef {
             if b.is_null() {
                 Ok(Some(None))
             } else {
-                Ok(Some(Some(unsafe { Message::from_ptr(b) })))
+                Ok(Some(Some(unsafe { Message::from_reserved_ptr(b, permit) })))
             }
         } else {
             Ok(None)
@@ -1716,21 +1735,17 @@ impl BusRef {
             .map_err(|error| error.with_argument("member"))?;
         let member = MemberName::from_bytes(member.to_bytes_with_nul())
             .map_err(|error| error.with_argument("member"))?;
-        let mut m = MaybeUninit::uninit();
-        ffi_result(
-            unsafe {
+        unsafe {
+            Message::acquire("sd_bus_message_new_signal", |out| {
                 ffi::bus::sd_bus_message_new_signal(
                     self.as_ptr(),
-                    m.as_mut_ptr(),
+                    out,
                     path.as_ptr() as *const _,
                     interface.as_ptr() as *const _,
                     member.as_ptr() as *const _,
                 )
-            },
-            "sd_bus_message_new_signal",
-        )?;
-        let m = unsafe { m.assume_init() };
-        Ok(unsafe { Message::from_ptr(m) })
+            })
+        }
     }
 
     /// This corresponds to [`sd_bus_message_new_method_call`].
@@ -1764,22 +1779,18 @@ impl BusRef {
             .map_err(|error| error.with_argument("member"))?;
         let member = MemberName::from_bytes(member.to_bytes_with_nul())
             .map_err(|error| error.with_argument("member"))?;
-        let mut m = MaybeUninit::uninit();
-        ffi_result(
-            unsafe {
+        unsafe {
+            Message::acquire("sd_bus_message_new_method_call", |out| {
                 ffi::bus::sd_bus_message_new_method_call(
                     self.as_ptr(),
-                    m.as_mut_ptr(),
+                    out,
                     dest as *const _ as *const _,
                     path as *const _ as *const _,
                     interface as *const _ as *const _,
                     member as *const _ as *const _,
                 )
-            },
-            "sd_bus_message_new_method_call",
-        )?;
-        let m = unsafe { m.assume_init() };
-        Ok(unsafe { Message::from_ptr(m) })
+            })
+        }
     }
 
     // new_method_errno
@@ -1995,16 +2006,17 @@ impl Track {
  * it
  */
 
-foreign_type! {
-    /// A message to be sent or that was received over dbus
+guarded_foreign_type!(
+    /// An owned D-Bus message. Clones share the native message.
     ///
-    /// This is reference counted, cloned objects refer to the same root object.
-    pub unsafe type Message {
-        type CType = ffi::bus::sd_bus_message;
-        fn drop = ffi::bus::sd_bus_message_unref;
-        fn clone = ffi::bus::sd_bus_message_ref;
-    }
-}
+    /// By default, cloning panics at the shared [owned reference limit](crate::bus#owned-reference-limit).
+    Message,
+    MessageRef,
+    MessageTransfer,
+    ffi::bus::sd_bus_message,
+    ffi::bus::sd_bus_message_ref,
+    ffi::bus::sd_bus_message_unref
+);
 
 /// An iterator over the elements of a `Message`, use this to read data out of a message.
 ///
@@ -2387,6 +2399,7 @@ impl MessageRef {
     /// [`sd_bus_call`]: https://www.freedesktop.org/software/systemd/man/sd_bus_call.html
     #[inline]
     pub fn call(&mut self, usec: u64) -> Result<Message> {
+        let permit = ReferencePermit::reserve("sd_bus_call").map_err(Error::from)?;
         let mut r = MaybeUninit::uninit();
         let mut e = RawError::new();
         unsafe {
@@ -2399,7 +2412,7 @@ impl MessageRef {
             );
         }
         e.into_result()
-            .map(|_| unsafe { Message::from_ptr(r.assume_init()) })
+            .map(|_| unsafe { Message::from_reserved_ptr(r.assume_init(), permit) })
     }
 
     // XXX: we may need to move this, unclear we have the right lifetime here (we're being too
@@ -2453,18 +2466,11 @@ impl MessageRef {
     /// [`sd_bus_message_new_method_error`]: https://www.freedesktop.org/software/systemd/man/sd_bus_message_new_method_error.html
     #[inline]
     pub fn new_method_error(&mut self, error: &Error) -> crate::Result<Message> {
-        let mut m = MaybeUninit::uninit();
-        ffi_result(
-            unsafe {
-                ffi::bus::sd_bus_message_new_method_error(
-                    self.as_ptr(),
-                    m.as_mut_ptr(),
-                    error.as_ptr(),
-                )
-            },
-            "sd_bus_message_new_method_error",
-        )?;
-        Ok(unsafe { Message::from_ptr(m.assume_init()) })
+        unsafe {
+            Message::acquire("sd_bus_message_new_method_error", |out| {
+                ffi::bus::sd_bus_message_new_method_error(self.as_ptr(), out, error.as_ptr())
+            })
+        }
     }
 
     /// This corresponds to [`sd_bus_message_new_method_return`]
@@ -2472,12 +2478,11 @@ impl MessageRef {
     /// [`sd_bus_message_new_method_return`]: https://www.freedesktop.org/software/systemd/man/sd_bus_message_new_method_return.html
     #[inline]
     pub fn new_method_return(&mut self) -> crate::Result<Message> {
-        let mut m = MaybeUninit::uninit();
-        ffi_result(
-            unsafe { ffi::bus::sd_bus_message_new_method_return(self.as_ptr(), m.as_mut_ptr()) },
-            "sd_bus_message_new_method_return",
-        )?;
-        Ok(unsafe { Message::from_ptr(m.assume_init()) })
+        unsafe {
+            Message::acquire("sd_bus_message_new_method_return", |out| {
+                ffi::bus::sd_bus_message_new_method_return(self.as_ptr(), out)
+            })
+        }
     }
 
     /// Raw access to append data to this message
