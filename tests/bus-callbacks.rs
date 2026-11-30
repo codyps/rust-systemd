@@ -312,6 +312,175 @@ fn independent_connections() {
     }
 }
 
+#[cfg(not(rust_systemd_assume_checked_bus_refcounts))]
+#[test]
+fn bare_ownership_transfers_are_unavailable() {
+    // The marker is uniquely inferable only while the type lacks ForeignType.
+    trait Check<Marker> {
+        fn check() {}
+    }
+    impl<T> Check<()> for T {}
+    impl<T: foreign_types::ForeignType> Check<u8> for T {}
+    <bus::Bus as Check<_>>::check();
+    <bus::Message as Check<_>>::check();
+}
+
+const RUST_REFERENCE_LIMIT: usize = 1 << 20;
+
+fn reference_limit() {
+    let mut bus = bus::Bus::default_user().unwrap();
+    let message = get_id(&mut bus);
+    // Import references independently acquired by native code.
+    unsafe {
+        let imported = bus::Bus::from_ptr(libsystemd_sys::bus::sd_bus_ref(bus.as_ptr()));
+        assert_eq!(imported.as_ptr(), bus.as_ptr());
+        let imported =
+            bus::Message::from_ptr(libsystemd_sys::bus::sd_bus_message_ref(message.as_ptr()));
+        assert_eq!(imported.as_ptr(), message.as_ptr());
+    }
+    // Each native handoff runs more times than the shared budget allows live handles.
+    // Rust retains the original bus and message throughout.
+    for _ in 0..=RUST_REFERENCE_LIMIT {
+        let (ptr, token) = bus.clone().into_raw();
+        unsafe {
+            libsystemd_sys::bus::sd_bus_unref(ptr);
+            token.released();
+        }
+        let (ptr, token) = message.clone().into_raw();
+        unsafe {
+            libsystemd_sys::bus::sd_bus_message_unref(ptr);
+            token.released();
+        }
+    }
+    check_limit(bus, message);
+}
+
+#[cfg(rust_systemd_assume_checked_bus_refcounts)]
+fn check_limit(mut bus: bus::Bus, mut message: bus::Message) {
+    use foreign_types::ForeignType;
+
+    fn round_trip<T: ForeignType>(handle: T) -> T {
+        let borrowed = handle.as_ptr();
+        let owned = handle.into_ptr();
+        assert_eq!(borrowed, owned);
+        unsafe { T::from_ptr(owned) }
+    }
+
+    // Keep more handles live at once than the default Rust budget permits.
+    let handles = vec![message.clone(); RUST_REFERENCE_LIMIT + 1];
+    assert_eq!(round_trip(bus.clone()).as_ptr(), bus.as_ptr());
+    assert_eq!(round_trip(message.clone()).as_ptr(), message.as_ptr());
+    for _ in 0..=RUST_REFERENCE_LIMIT {
+        unsafe {
+            libsystemd_sys::bus::sd_bus_unref(bus.clone().into_ptr());
+            libsystemd_sys::bus::sd_bus_message_unref(message.clone().into_ptr());
+        }
+    }
+    let (ptr, token) = bus.clone().into_raw();
+    assert_eq!(unsafe { token.reclaim() }.as_ptr(), ptr);
+    let (ptr, token) = message.clone().into_raw();
+    assert_eq!(unsafe { token.reclaim() }.as_ptr(), ptr);
+
+    let shared = bus::Bus::default_user().unwrap();
+    assert_eq!(shared.as_ptr(), bus.as_ptr());
+    pump(&mut bus);
+    assert!(message.call(1_000_000).unwrap().sender().is_some());
+    drop(handles);
+}
+
+#[cfg(not(rust_systemd_assume_checked_bus_refcounts))]
+fn check_limit(mut bus: bus::Bus, mut message: bus::Message) {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let mut handles: Vec<_> = (2..RUST_REFERENCE_LIMIT).map(|_| bus.clone()).collect();
+
+    fn overflow<T>(result: systemd::Result<T>, operation: &str) {
+        let error = result.err().expect("reference acquisition should fail");
+        assert_eq!(error.raw_os_error(), Some(libc::EOVERFLOW));
+        assert_eq!(error.operation(), Some(operation));
+    }
+
+    fn limit_panic(f: impl FnOnce()) {
+        let error =
+            catch_unwind(AssertUnwindSafe(f)).expect_err("reference acquisition should panic");
+        assert_eq!(
+            error.downcast_ref::<&str>(),
+            Some(&"sd-bus reference limit reached")
+        );
+    }
+
+    overflow(bus::Bus::default(), "sd_bus_default");
+    overflow(bus::Bus::default_user(), "sd_bus_default_user");
+    overflow(bus::Bus::default_system(), "sd_bus_default_system");
+    overflow(bus::Bus::open_user(), "sd_bus_open_user");
+    overflow(
+        bus.new_signal("/test", "org.example.Test", "Signal"),
+        "sd_bus_message_new_signal",
+    );
+    overflow(bus.process(), "sd_bus_process");
+    overflow(bus.process_priority(0), "sd_bus_process_priority");
+    let error = message.call(1_000_000).err().unwrap();
+    let expected = bus::Error::from(std::io::Error::from_raw_os_error(libc::EOVERFLOW));
+    assert_eq!(error.name(), expected.name());
+    let detail: &str = error.message().unwrap().as_ref();
+    assert!(detail.contains("sd_bus_call"));
+
+    limit_panic(|| drop(bus.clone()));
+    limit_panic(|| drop(message.bus().to_owned()));
+    limit_panic(|| drop(message.clone()));
+    limit_panic(|| drop(message.as_ref().to_owned()));
+    limit_panic(|| unsafe {
+        let raw = libsystemd_sys::bus::sd_bus_ref(bus.as_ptr());
+        drop(bus::Bus::from_ptr(raw));
+    });
+
+    drop(handles.pop());
+    let shared = bus::Bus::default_user().unwrap();
+    assert_eq!(shared.as_ptr(), bus.as_ptr());
+    drop(shared);
+
+    // A native failure, and processing without a returned message, both
+    // release the reservation so the real method call can acquire its reply.
+    let error = message.new_method_return().err().unwrap();
+    assert_ne!(error.raw_os_error(), Some(libc::EOVERFLOW));
+    let mut independent_bus = bus::Bus::open_user().unwrap();
+    independent_bus.close();
+    drop(independent_bus);
+    pump(&mut bus);
+    let reply = message.call(1_000_000).unwrap();
+    assert!(reply.sender().is_some());
+    drop(reply);
+
+    // A forgotten clone retains its charge across both types.
+    std::mem::forget(message.clone());
+    overflow(bus::Bus::default_user(), "sd_bus_default_user");
+
+    // Ownership can also come back while the budget is full.
+    let (raw, token) = handles.pop().unwrap().into_raw();
+    assert_eq!(raw, bus.as_ptr());
+    overflow(bus::Bus::default_user(), "sd_bus_default_user");
+    let returned = unsafe { token.reclaim() };
+    assert_eq!(returned.as_ptr(), raw);
+    drop(returned);
+
+    let (raw, token) = message.clone().into_raw();
+    let returned = unsafe { token.reclaim() };
+    assert_eq!(returned.as_ptr(), raw);
+    drop(returned);
+
+    // Losing the token leaves capacity charged, even after native release.
+    {
+        let (raw, _lost_token) = bus.clone().into_raw();
+        unsafe { libsystemd_sys::bus::sd_bus_unref(raw) };
+    }
+    overflow(bus::Bus::default_user(), "sd_bus_default_user");
+
+    drop(handles.pop());
+    drop(message.bus().to_owned());
+    drop(message.as_ref().to_owned());
+    assert!(bus.unique_name().is_ok());
+}
+
 fn connection_errors() {
     macro_rules! check {
         ($open:path, $native:path) => {{
@@ -387,6 +556,8 @@ fn callback_lifetimes_on_private_bus() {
     if let Ok(case) = std::env::var(CHILD_CASE) {
         if case == "connections" {
             independent_connections();
+        } else if case == "reference-limit" {
+            reference_limit();
         } else if case == "connection-errors" {
             connection_errors();
         } else if case == "flush-close" {
@@ -420,6 +591,7 @@ fn callback_lifetimes_on_private_bus() {
     assert!(!address.is_empty(), "private bus failed to start");
     for case in [
         "connections",
+        "reference-limit",
         "connection-errors",
         "flush-close",
         "machine",

@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Breaking changes and migration
+
+- `Bus` and `Message` now bound outstanding native references on older libsystemd
+  releases. Both expose inherent `as_ptr()` for borrowing and unsafe `from_ptr()`
+  for importing an independently owned native reference. Replace
+  `ForeignType::into_ptr()` with `let (ptr, token) = handle.into_raw();`.
+  Keep the token until the native owner returns the reference (unsafe
+  `token.reclaim()`) or releases it (unsafe `token.released()`). Packagers
+  that guarantee checked native bus and message refcounts at runtime can
+  disable the Rust reference limit and restore `foreign_types::ForeignType`
+  for both owned types with the
+  [packager cfg](README.md#packager-override-for-raw-d-bus-ownership-transfers).
+
 ## [0.11.1](https://github.com/codyps/rust-systemd/compare/systemd-0.11.0...systemd-0.11.1) - 2026-10-28
 
 ### Fixed
