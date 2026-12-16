@@ -149,7 +149,6 @@ fn login_string_errors_are_consistent_without_panics() {
 #[cfg(feature = "bus")]
 #[test]
 fn bus_metadata_containers_and_payloads_accept_mixed_string_forms() {
-    use foreign_types::ForeignType;
     use systemd::bus::{Bus, ContainerType};
     let mut bus = Bus::default_system().unwrap();
     let mut message = bus

@@ -1,6 +1,5 @@
 #![cfg(feature = "bus")]
 
-use foreign_types::ForeignType;
 use std::collections::{BTreeMap, HashMap};
 use systemd::bus::types::{DictEntry, FromSdBusMessage, SdBusType, ToSdBusMessage, Variant};
 use systemd::bus::{self, ContainerType, Message, MessageIter};

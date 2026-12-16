@@ -85,7 +85,6 @@ fn constructors_reject_invalid_names_and_enforce_length_limits() {
 
 #[test]
 fn constructed_names_work_as_metadata_and_typed_message_values() {
-    use foreign_types::ForeignType;
     let mut bus = Bus::default_system().unwrap();
     let mut message = bus
         .new_method_call(

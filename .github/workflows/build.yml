@@ -95,6 +95,15 @@ jobs:
         run: cargo hack --feature-powerset --skip unstable-doc-cfg test --all
         if: matrix.rust != 'nightly'
 
+      - name: Test raw ownership transfers with the packager cfg
+        if: matrix.rust == 'stable'
+        env:
+          RUSTFLAGS: --cfg rust_systemd_assume_checked_bus_refcounts
+          RUSTDOCFLAGS: --cfg rust_systemd_assume_checked_bus_refcounts
+        run: |
+          cargo test --locked -p systemd --test bus-callbacks
+          cargo test --locked -p systemd --doc
+
       - name: Build everything
         run: cargo hack --feature-powerset build --all --all-targets
         if: matrix.rust == 'nightly'

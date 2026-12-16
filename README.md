@@ -121,6 +121,35 @@ The build checks the selected library's symbols and reports missing capabilities
 See the [API documentation](https://docs.rs/systemd) for feature requirements on
 individual functions.
 
+### Packager override for raw D-Bus ownership transfers
+
+By default, `Bus::into_raw()` and `Message::into_raw()` return a pointer and a
+token that keeps the reference counted until native code releases or returns it.
+This works with unpatched distro libraries. `as_ptr()` remains available for borrowing.
+
+Packagers can restore `foreign_types::ForeignType` for both types, including
+the token-free `into_ptr()`, by compiling the `systemd` crate with this cfg:
+
+```sh
+RUSTFLAGS="--cfg rust_systemd_assume_checked_bus_refcounts" cargo build
+```
+
+Set the same `RUSTDOCFLAGS` when building documentation or running doctests.
+The packager must guarantee that **every libsystemd or libelogind the deployed
+program can load** has the [upstream overflow checks](https://github.com/systemd/systemd/commit/454a9cab0ab7f6f76823aab48d1bfae60643b797)
+or equivalent protection. Every increment of a bus or message reference count,
+including the bus reference acquired internally by a message, must preserve
+ownership or stop execution before overflow. Enforce this for runtime upgrades,
+downgrades, and library substitutions. The build-time library version and
+symbol probes cannot establish this guarantee.
+
+The override removes the shared Rust counter and its 1,048,576-reference limit.
+The native library enforces its own reference limits and may abort on overflow.
+Running such a build against an unchecked library can make safe Rust code
+memory-unsafe. Tracked transfers work in both configurations. Use
+`token.reclaim()` when ownership returns, or `token.released()` after the native
+owner releases the reference. With the override, neither operation updates a Rust counter.
+
 ## Native library selection
 
 By default, pkg-config locates `libsystemd`. Set `SYSTEMD_PKG_NAME=libelogind`
