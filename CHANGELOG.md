@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.11.2](https://github.com/codyps/rust-systemd/compare/systemd-0.11.1...systemd-0.11.2) - 2026-12-16
+
+### Other
+
+- Merge pull request #378 from codyps/dependabot/cargo/memchr-2.8.4
+- *(deps)* bump serde from 1.0.229 to 1.0.230
+- *(deps)* bump memchr from 2.8.3 to 2.8.4
+- *(deps)* bump log from 0.4.34 to 0.4.35
+- use main as the default branch
+
 ## [0.11.1](https://github.com/codyps/rust-systemd/compare/systemd-0.11.0...systemd-0.11.1) - 2026-10-28
 
 ### Fixed
