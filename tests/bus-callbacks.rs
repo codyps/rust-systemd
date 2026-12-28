@@ -372,7 +372,72 @@ fn flush_and_close() {
     receiver.close();
 }
 
+fn failed_call_after_disconnect(prioritized: bool) {
+    // This case ends its bus, so it cannot share the parent's.
+    let (daemon, address) = PrivateBus::start();
+    std::env::set_var("DBUS_SESSION_BUS_ADDRESS", address);
+    let mut client = bus::Bus::open_user().unwrap();
+    let silent = bus::Bus::open_user().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    client
+        .new_method_call(
+            silent.unique_name().unwrap(),
+            "/org/example/Test",
+            "org.example.Test",
+            "NeverAnswered",
+        )
+        .unwrap()
+        .call_async(
+            move |message| {
+                assert!(message.error().is_some());
+                observed.fetch_add(1, Ordering::SeqCst);
+                Err(bus::Error::new("org.example.Failed", None::<&str>).unwrap())
+            },
+            0,
+        )
+        .unwrap();
+    client.flush().unwrap();
+    drop(daemon);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let progress = if prioritized {
+            client.process_priority(0).unwrap()
+        } else {
+            client.process().unwrap()
+        };
+        if calls.load(Ordering::SeqCst) == 1 {
+            // The failed callback is progress, but there is no message to return.
+            assert!(matches!(progress, Some(None)));
+            break;
+        }
+        assert!(Instant::now() < deadline, "pending call was not failed");
+        if progress.is_none() {
+            client.wait(Some(Duration::from_millis(10))).unwrap();
+        }
+    }
+}
+
 struct PrivateBus(Child);
+
+impl PrivateBus {
+    fn start() -> (Self, String) {
+        let child = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("install dbus-daemon to run the private-bus integration tests");
+        let mut bus = PrivateBus(child);
+        let mut address = String::new();
+        BufReader::new(bus.0.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        assert!(!address.is_empty(), "private bus failed to start");
+        (bus, address.trim().to_owned())
+    }
+}
 
 impl Drop for PrivateBus {
     fn drop(&mut self) {
@@ -401,23 +466,16 @@ fn callback_lifetimes_on_private_bus() {
             container_round_trip();
         } else if case == "persistent" {
             persistent_object();
+        } else if case == "call-disconnect" {
+            failed_call_after_disconnect(false);
+        } else if case == "call-disconnect-priority" {
+            failed_call_after_disconnect(true);
         } else {
             one_shot(&case);
         }
         return;
     }
-    let child = Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--print-address=1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("install dbus-daemon to run the private-bus integration tests");
-    let mut bus = PrivateBus(child);
-    let mut address = String::new();
-    BufReader::new(bus.0.stdout.take().unwrap())
-        .read_line(&mut address)
-        .unwrap();
-    assert!(!address.is_empty(), "private bus failed to start");
+    let (_bus, address) = PrivateBus::start();
     for case in [
         "connections",
         "connection-errors",
@@ -430,6 +488,8 @@ fn callback_lifetimes_on_private_bus() {
         "call-complete",
         "call-drop",
         "call-failed",
+        "call-disconnect",
+        "call-disconnect-priority",
         "name-complete",
         "name-drop",
         "name-failed",
@@ -437,7 +497,7 @@ fn callback_lifetimes_on_private_bus() {
         let bus_address = if case == "connection-errors" {
             "rust-systemd-invalid:"
         } else {
-            address.trim()
+            address.as_str()
         };
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
