@@ -101,6 +101,7 @@ use crate::CStrArgument;
 use ffi::{c_char, c_int, c_void, pid_t};
 use foreign_types::ForeignTypeRef;
 use reference::{guarded_foreign_type, reference_limit_reached, ReferencePermit};
+use std::borrow::Cow;
 use std::ffi::CStr;
 use std::fmt;
 use std::marker::PhantomData;
@@ -783,7 +784,18 @@ impl Error {
     /// # Safety
     ///
     /// - `raw` must be populated with valid pointers, is it is if returned by another sd_bus api.
-    unsafe fn from_raw(raw: RawError) -> Error {
+    unsafe fn from_raw(mut raw: RawError) -> Error {
+        // libsystemd takes errno messages from strerror_r, which uses the
+        // encoding of the current locale.
+        if !raw.inner.message.is_null() {
+            if let Cow::Owned(message) = CStr::from_ptr(raw.inner.message).to_string_lossy() {
+                let message = message + "\0";
+                raw = RawError::with(
+                    Utf8CStr::from_ptr_unchecked(raw.inner.name),
+                    Utf8CStr::from_bytes(message.as_bytes()).ok(),
+                );
+            }
+        }
         let n = CStr::from_ptr(raw.inner.name).to_bytes_with_nul().len();
         let m = if raw.inner.message.is_null() {
             0
@@ -1118,6 +1130,22 @@ fn t_raw_error() {
     let name = Utf8CStr::from_bytes(b"name\0").unwrap();
     let message = Utf8CStr::from_bytes(b"error\0").unwrap();
     RawError::new().set(name, Some(message))
+}
+
+#[test]
+fn error_message_from_other_encodings_is_utf8() {
+    // SAFETY: both strings are static and NUL-terminated, and need_free=0 keeps
+    // libsystemd from freeing them.
+    let error = unsafe {
+        Error::from_raw(RawError::from_raw(ffi::bus::sd_bus_error {
+            name: b"org.example.Failure\0".as_ptr().cast(),
+            message: b"F\xf6rbindelsen\0".as_ptr().cast(),
+            need_free: 0,
+        }))
+    };
+    assert_eq!(error.name().as_bytes(), b"org.example.Failure");
+    let message: &str = error.message().unwrap().as_ref();
+    assert_eq!(message, "F\u{fffd}rbindelsen");
 }
 
 #[test]
