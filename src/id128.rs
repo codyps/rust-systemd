@@ -25,7 +25,7 @@ impl fmt::Debug for Id128 {
 
 impl fmt::Display for Id128 {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for b in self.inner.bytes.iter() {
+        for b in self.as_bytes() {
             write!(fmt, "{b:02x}")?;
         }
         Ok(())
@@ -125,7 +125,7 @@ impl Id128 {
     }
 
     pub fn as_bytes(&self) -> &[u8; 16] {
-        &self.inner.bytes
+        self.inner.as_bytes()
     }
 
     pub fn as_raw(&self) -> &ffi::id128::sd_id128_t {
