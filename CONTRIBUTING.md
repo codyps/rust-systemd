@@ -22,6 +22,14 @@ CI checks the supported feature combinations and native linking behavior.
 See [.github/RELEASING.md](.github/RELEASING.md) for release preparation,
 trusted publishing, and automation setup.
 
+## Minimum libsystemd version
+
+The [native compatibility workflow](.github/workflows/compatibility.yml)
+runs the default workspace tests on AlmaLinux 8 with its packaged libsystemd
+239 and a private D-Bus daemon. It runs on pull requests, pushes to `main`,
+and manual dispatch, independently of release validation. AlmaLinux includes
+backports, so this job complements the build workflow's API capability checks.
+
 ## Architecture tests
 
 The [architecture workflow](.github/workflows/architectures.yml) runs the

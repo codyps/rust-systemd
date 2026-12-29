@@ -1,0 +1,27 @@
+name: Native compatibility
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  almalinux-8:
+    runs-on: ubuntu-latest
+    container: almalinux:8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and test dependencies
+        run: dnf install -y cargo gcc pkgconf-pkg-config systemd-devel dbus-daemon
+      - name: Test the workspace with libsystemd 239
+        run: |
+          pkg-config --exact-version=239 libsystemd
+          # Use a private bus for system bus calls in the container.
+          dbus-run-session -- sh -e <<'EOF'
+            export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
+            cargo test --workspace --locked --no-fail-fast
+          EOF
