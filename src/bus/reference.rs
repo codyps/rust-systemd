@@ -1,52 +1,99 @@
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-
-// Each message reference can also hold a bus reference. Charge both kinds
-// together, even across threads. The two limits combined leave over 93% of
-// a 32-bit unsigned counter for native code and other copies of the crate.
-const LIVE_LIMIT: usize = 1 << 20;
-const EXPORT_LIMIT: usize = 1 << 28;
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-pub(super) static EXPORTS: AtomicUsize = AtomicUsize::new(0);
-
-// Only the counts are shared. The counters never publish object contents.
-fn increment(counter: &AtomicUsize, limit: usize) -> bool {
-    let mut count = counter.load(Relaxed);
-    while count < limit {
-        match counter.compare_exchange_weak(count, count + 1, Relaxed, Relaxed) {
-            Ok(_) => return true,
-            Err(current) => count = current,
-        }
-    }
-    false
-}
-
 // Reserve before calling C. An error or a successful call returning no
 // handle drops the permit. Otherwise it lives until after the native unref.
 pub(super) struct ReferencePermit(());
 
+// Only for deployments that guarantee checked native counters at runtime.
+#[cfg(rust_systemd_assume_checked_bus_refcounts)]
 impl ReferencePermit {
-    pub(super) fn reserve(operation: &'static str) -> crate::Result<Self> {
-        if increment(&LIVE, LIVE_LIMIT) {
-            Ok(Self(()))
-        } else {
-            Err(crate::Error::from_raw_os_error(libc::EOVERFLOW).with_operation(operation))
-        }
-    }
-
-    pub(super) fn export(&self, exports: &AtomicUsize) {
-        // Charge the export first. On panic the original handle still drops
-        // normally. On success into_ptr forgets it, so return its live slot here.
-        assert!(
-            increment(exports, EXPORT_LIMIT),
-            "sd-bus raw transfer limit reached"
-        );
-        LIVE.fetch_sub(1, Relaxed);
+    #[inline]
+    pub(super) fn reserve(_: &'static str) -> crate::Result<Self> {
+        Ok(Self(()))
     }
 }
 
-impl Drop for ReferencePermit {
-    fn drop(&mut self) {
-        LIVE.fetch_sub(1, Relaxed);
+#[cfg(not(rust_systemd_assume_checked_bus_refcounts))]
+pub(super) mod accounting {
+    use super::ReferencePermit;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    // Each message reference can also hold a bus reference. Charge both kinds
+    // together, even across threads. The two limits combined leave over 93% of
+    // a 32-bit unsigned counter for native code and other copies of the crate.
+    const LIVE_LIMIT: usize = 1 << 20;
+    const EXPORT_LIMIT: usize = 1 << 28;
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    pub(in crate::bus) static EXPORTS: AtomicUsize = AtomicUsize::new(0);
+
+    // Only the counts are shared. The counters never publish object contents.
+    fn increment(counter: &AtomicUsize, limit: usize) -> bool {
+        let mut count = counter.load(Relaxed);
+        while count < limit {
+            match counter.compare_exchange_weak(count, count + 1, Relaxed, Relaxed) {
+                Ok(_) => return true,
+                Err(current) => count = current,
+            }
+        }
+        false
+    }
+
+    impl ReferencePermit {
+        pub(in crate::bus) fn reserve(operation: &'static str) -> crate::Result<Self> {
+            if increment(&LIVE, LIVE_LIMIT) {
+                Ok(Self(()))
+            } else {
+                Err(crate::Error::from_raw_os_error(libc::EOVERFLOW).with_operation(operation))
+            }
+        }
+
+        pub(in crate::bus) fn export(&self, exports: &AtomicUsize) {
+            // Charge the export first. On panic the original handle still drops
+            // normally. On success into_ptr forgets it, so return its live slot here.
+            assert!(
+                increment(exports, EXPORT_LIMIT),
+                "sd-bus raw transfer limit reached"
+            );
+            LIVE.fetch_sub(1, Relaxed);
+        }
+    }
+
+    impl Drop for ReferencePermit {
+        fn drop(&mut self) {
+            LIVE.fetch_sub(1, Relaxed);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::bus::Bus;
+        use foreign_types::ForeignType;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        #[test]
+        fn exhausted_exports_leave_rust_handles_usable() {
+            // Use a local counter so other tests can export concurrently.
+            let exports = AtomicUsize::new(EXPORT_LIMIT - 2);
+            let mut raw = std::ptr::null_mut();
+            // SAFETY: sd_bus_new writes a fresh owned reference on success.
+            let bus = unsafe {
+                assert!(ffi::bus::sd_bus_new(&mut raw) >= 0);
+                Bus::from_ptr(raw)
+            };
+            // SAFETY: Each export owns one reference. Release the first in C
+            // and return the second to Rust. Neither refunds an export.
+            unsafe {
+                ffi::bus::sd_bus_unref(bus.clone().export(&exports));
+                drop(Bus::from_ptr(bus.clone().export(&exports)));
+            }
+            let panic =
+                catch_unwind(AssertUnwindSafe(|| bus.clone().export(&exports))).unwrap_err();
+            assert_eq!(
+                panic.downcast_ref::<&str>(),
+                Some(&"sd-bus raw transfer limit reached")
+            );
+            assert_eq!(exports.load(Relaxed), EXPORT_LIMIT);
+            assert_eq!(bus.clone().as_ptr(), bus.as_ptr());
+        }
     }
 }
 
@@ -62,7 +109,7 @@ macro_rules! guarded_foreign_type {
         #[repr(transparent)]
         pub struct $owned {
             raw: std::ptr::NonNull<$raw>,
-            permit: ReferencePermit,
+            _permit: ReferencePermit,
         }
 
         #[doc = concat!("A borrowed reference to a [`", stringify!($owned), "`].")]
@@ -73,7 +120,7 @@ macro_rules! guarded_foreign_type {
             unsafe fn from_reserved_ptr(raw: *mut $raw, permit: ReferencePermit) -> Self {
                 Self {
                     raw: std::ptr::NonNull::new(raw).expect("sd-bus returned a null reference"),
-                    permit,
+                    _permit: permit,
                 }
             }
 
@@ -88,9 +135,10 @@ macro_rules! guarded_foreign_type {
                 Ok(unsafe { Self::from_reserved_ptr(raw, permit) })
             }
 
+            #[cfg(not(rust_systemd_assume_checked_bus_refcounts))]
             fn export(self, exports: &std::sync::atomic::AtomicUsize) -> *mut $raw {
                 let raw = self.raw.as_ptr();
-                self.permit.export(exports);
+                self._permit.export(exports);
                 std::mem::forget(self);
                 raw
             }
@@ -104,8 +152,10 @@ macro_rules! guarded_foreign_type {
                 self.raw.as_ptr()
             }
 
+            // Without accounting the trait's default into_ptr transfers ownership.
+            #[cfg(not(rust_systemd_assume_checked_bus_refcounts))]
             fn into_ptr(self) -> *mut $raw {
-                self.export(&reference::EXPORTS)
+                self.export(&reference::accounting::EXPORTS)
             }
 
             unsafe fn from_ptr(raw: *mut $raw) -> Self {
@@ -189,36 +239,3 @@ macro_rules! guarded_foreign_type {
 }
 
 pub(super) use guarded_foreign_type;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::bus::Bus;
-    use foreign_types::ForeignType;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
-
-    #[test]
-    fn exhausted_exports_leave_rust_handles_usable() {
-        // Use a local counter so other tests can export concurrently.
-        let exports = AtomicUsize::new(EXPORT_LIMIT - 2);
-        let mut raw = std::ptr::null_mut();
-        // SAFETY: sd_bus_new writes a fresh owned reference on success.
-        let bus = unsafe {
-            assert!(ffi::bus::sd_bus_new(&mut raw) >= 0);
-            Bus::from_ptr(raw)
-        };
-        // SAFETY: Each export owns one reference. Release the first in C
-        // and return the second to Rust. Neither refunds an export.
-        unsafe {
-            ffi::bus::sd_bus_unref(bus.clone().export(&exports));
-            drop(Bus::from_ptr(bus.clone().export(&exports)));
-        }
-        let panic = catch_unwind(AssertUnwindSafe(|| bus.clone().export(&exports))).unwrap_err();
-        assert_eq!(
-            panic.downcast_ref::<&str>(),
-            Some(&"sd-bus raw transfer limit reached")
-        );
-        assert_eq!(exports.load(Relaxed), EXPORT_LIMIT);
-        assert_eq!(bus.clone().as_ptr(), bus.as_ptr());
-    }
-}

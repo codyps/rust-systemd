@@ -10,6 +10,9 @@ include = ["Cargo.toml", "src/**/*.rs", "COPYING", "/README.md", "/CHANGELOG.md"
 readme = "README.md"
 edition = "2018"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(rust_systemd_assume_checked_bus_refcounts)"] }
+
 [features]
 default = ["bus", "journal"]
 

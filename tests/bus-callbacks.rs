@@ -340,6 +340,24 @@ fn reference_limit() {
     check_limit(bus, message);
 }
 
+#[cfg(rust_systemd_assume_checked_bus_refcounts)]
+fn check_limit(mut bus: bus::Bus, mut message: bus::Message) {
+    // Exceed the Rust limit while remaining far below native overflow, even
+    // on CI hosts whose libraries lack the upstream checks.
+    let handles = vec![message.clone(); RUST_REFERENCE_LIMIT + 1];
+    let shared = bus::Bus::default_user().unwrap();
+    assert_eq!(shared.as_ptr(), bus.as_ptr());
+    // SAFETY: Return each exported reference exactly once.
+    unsafe {
+        drop(bus::Bus::from_ptr(bus.clone().into_ptr()));
+        drop(bus::Message::from_ptr(message.clone().into_ptr()));
+    }
+    pump(&mut bus);
+    assert!(message.call(1_000_000).unwrap().sender().is_some());
+    drop(handles);
+}
+
+#[cfg(not(rust_systemd_assume_checked_bus_refcounts))]
 fn check_limit(mut bus: bus::Bus, mut message: bus::Message) {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 

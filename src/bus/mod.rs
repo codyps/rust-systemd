@@ -50,7 +50,7 @@
 
 //! # Owned reference limit
 //!
-//! [`Bus`](crate::bus::Bus) and [`Message`](crate::bus::Message) share a limit
+//! By default, [`Bus`](crate::bus::Bus) and [`Message`](crate::bus::Message) share a limit
 //! of 1,048,576 owned references across all threads using this instance of
 //! the crate. An owned message reference can also hold a native bus reference.
 //! Fallible operations that acquire an owned reference return `EOVERFLOW`
@@ -70,9 +70,13 @@
 //! `as_ptr()` when possible.
 //!
 //! These limits only bound references acquired through this crate instance.
-//! They also apply on patched libraries. Prefer libraries with the
-//! [native overflow checks](https://github.com/systemd/systemd/commit/454a9cab0ab7f6f76823aab48d1bfae60643b797)
-//! for protection across all callers.
+//! They apply even on patched libraries unless the packager compiles this
+//! crate with `--cfg rust_systemd_assume_checked_bus_refcounts`. This removes
+//! both counters and leaves overflow handling to the native library, which
+//! may abort. The packager must guarantee that every runtime library,
+//! including replacements, has the [native overflow checks](https://github.com/systemd/systemd/commit/454a9cab0ab7f6f76823aab48d1bfae60643b797)
+//! from libsystemd 263 or equivalent protection for all bus and message
+//! references. Otherwise safe Rust code can cause a use-after-free.
 
 // Persistent issues:
 //
@@ -1201,7 +1205,7 @@ unsafe fn float_userdata_slot<F>(
 guarded_foreign_type!(
     /// An owned D-Bus connection. Clones share the native connection.
     ///
-    /// Cloning panics at the shared [owned reference limit](crate::bus#owned-reference-limit).
+    /// By default, cloning panics at the shared [owned reference limit](crate::bus#owned-reference-limit).
     Bus,
     BusRef,
     ffi::bus::sd_bus,
@@ -1992,7 +1996,7 @@ impl Track {
 guarded_foreign_type!(
     /// An owned D-Bus message. Clones share the native message.
     ///
-    /// Cloning panics at the shared [owned reference limit](crate::bus#owned-reference-limit).
+    /// By default, cloning panics at the shared [owned reference limit](crate::bus#owned-reference-limit).
     Message,
     MessageRef,
     ffi::bus::sd_bus_message,

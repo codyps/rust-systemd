@@ -126,7 +126,7 @@ individual functions.
 Older versions of libsystemd can overflow a native reference count when
 code repeatedly clones and forgets handles. Prefer a native library with
 [overflow checks](https://github.com/systemd/systemd/commit/454a9cab0ab7f6f76823aab48d1bfae60643b797).
-The Rust guard applies on all versions and covers only references acquired
+By default the guard applies on all versions. It covers references acquired
 through this instance of the crate. It cannot count independent references
 held by native code or other copies of the crate.
 
@@ -147,6 +147,36 @@ At one export per second the transfer limit lasts about 8.5 years. At 100
 per second it lasts about 31 days. For native calls that only borrow the
 pointer, keep the Rust handle alive and use `as_ptr()`, which consumes no
 transfer capacity.
+
+### Packager override for checked sd-bus reference counts
+
+**Enable this only if every runtime library is guaranteed to check for
+overflow.** Upstream libsystemd 263 includes the
+[reference-count fix](https://github.com/systemd/systemd/commit/454a9cab0ab7f6f76823aab48d1bfae60643b797).
+An older release with the full fix backported, or a compatible libelogind
+with equivalent checks, also qualifies. Every increment of a bus or message
+reference count, including increments inside the library, must preserve
+ownership or stop execution before wraparound.
+
+For a deployment that meets this requirement, compile the `systemd` crate
+with the following Rust configuration. Use the same setting for rustdoc
+when building documentation or running doctests.
+
+```sh
+export RUSTFLAGS="${RUSTFLAGS:-} --cfg rust_systemd_assume_checked_bus_refcounts"
+export RUSTDOCFLAGS="${RUSTDOCFLAGS:-} --cfg rust_systemd_assume_checked_bus_refcounts"
+cargo build --release
+```
+
+This removes both Rust limits and their atomic accounting. The public API,
+including `ForeignType`, stays the same. Native checks may abort the process
+at the native limit.
+
+For dynamic linking, enforce the guarantee across runtime package upgrades,
+downgrades, and library substitutions. A build-time version check or the
+presence of unrelated symbols cannot establish it. **Using the override
+with an unchecked library can cause use-after-free in safe Rust.** Leave
+the default guard enabled for binaries that may run with unknown libraries.
 
 ## Native library selection
 
