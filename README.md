@@ -111,7 +111,7 @@ version feature includes the earlier version features.
 
 | Feature | Additional APIs |
 | --- | --- |
-| `systemd_v240` | Boot-specific application IDs; bus method-call timeout APIs |
+| `systemd_v240` | Boot-specific application IDs; bus method-call timeout APIs; `Send` for `Journal` |
 | `systemd_v241` | Raw bus close-and-unref helper |
 | `systemd_v245` | Journal namespaces |
 | `systemd_v254` | Login session start-time queries |
