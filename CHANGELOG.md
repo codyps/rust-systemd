@@ -2,6 +2,29 @@
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/codyps/rust-systemd/compare/systemd-0.11.1...systemd-0.12.0) - 2026-12-29
+
+### Added
+
+- *(bus)* let packagers rely on checked native reference counts
+
+### Fixed
+
+- [**breaking**] match the native sd_id128_t union and ARM calling convention
+- initialize the message output of BusRef::process
+- [**breaking**] require an owned fd in daemon::tcp_listener
+- *(bus)* bound native references on unpatched libsystemd
+
+### Other
+
+- Merge main into #377 and keep sd-bus reference accounting private
+- *(deps)* bump libc from 0.2.191 to 0.2.192
+- Merge pull request #378 from codyps/dependabot/cargo/memchr-2.8.4
+- *(deps)* bump serde from 1.0.229 to 1.0.230
+- *(deps)* bump memchr from 2.8.3 to 2.8.4
+- *(deps)* bump log from 0.4.34 to 0.4.35
+- use main as the default branch
+
 ### Fixed
 
 - Bound native references acquired through `Bus` and `Message` to mitigate

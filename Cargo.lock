@@ -219,7 +219,7 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libsystemd-sys"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "build-env",
  "cfg-if",
@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "systemd"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "doc-comment",
  "foreign-types",
