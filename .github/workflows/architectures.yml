@@ -1,0 +1,68 @@
+name: Architecture tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y libsystemd-dev dbus-daemon
+      - run: cargo test --locked --workspace
+
+  armv7:
+    runs-on: ubuntu-24.04
+    env:
+      TARGET: armv7-unknown-linux-gnueabihf
+      TRIPLE: arm-linux-gnueabihf
+      ARCH: armhf
+      RUST_SYSTEMD_TEST_RUNNER: qemu-arm
+    steps: &cross-test
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.TARGET }}
+      - name: Install cross compiler, emulator and host D-Bus daemon
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y "gcc-$TRIPLE" "libc6-dev-$ARCH-cross" qemu-user dbus-daemon
+      - name: Run workspace tests under QEMU
+        run: |
+          export QEMU_LD_PREFIX="$RUNNER_TEMP/sysroot"
+          ci/prepare-sysroot.sh "$ARCH" "$QEMU_LD_PREFIX"
+          export SYSTEMD_LIB_DIR="$QEMU_LD_PREFIX/usr/lib/$TRIPLE"
+          export RUSTFLAGS="-C link-arg=-Wl,-rpath-link,$SYSTEMD_LIB_DIR"
+          export RUSTDOCFLAGS="$RUSTFLAGS"
+          # Noble's QEMU can loop on SO_PEERGROUPS when the private D-Bus
+          # daemon inherits multiple groups. Keep the runner's UID and GID.
+          sudo setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
+            env HOME="$HOME" PATH="$PATH" QEMU_LD_PREFIX="$QEMU_LD_PREFIX" \
+                SYSTEMD_LIB_DIR="$SYSTEMD_LIB_DIR" RUSTFLAGS="$RUSTFLAGS" \
+                RUSTDOCFLAGS="$RUSTDOCFLAGS" RUST_SYSTEMD_TEST_RUNNER="$RUST_SYSTEMD_TEST_RUNNER" \
+            cargo --config "target.$TARGET.linker='$TRIPLE-gcc'" \
+                  --config "target.$TARGET.runner='$RUST_SYSTEMD_TEST_RUNNER'" \
+                  test --locked --workspace --target "$TARGET" --no-fail-fast
+
+  s390x:
+    runs-on: ubuntu-24.04
+    env:
+      TARGET: s390x-unknown-linux-gnu
+      TRIPLE: s390x-linux-gnu
+      ARCH: s390x
+      RUST_SYSTEMD_TEST_RUNNER: qemu-s390x
+    steps: *cross-test
