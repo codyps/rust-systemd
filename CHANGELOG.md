@@ -4,35 +4,40 @@
 
 ## [0.12.0](https://github.com/codyps/rust-systemd/compare/systemd-0.11.1...systemd-0.12.0) - 2026-12-29
 
-### Added
+### Breaking changes and migration
 
-- *(bus)* let packagers rely on checked native reference counts
+- `daemon::tcp_listener` now takes an `OwnedFd` to prevent double closes.
+  Pass an owned descriptor directly or convert an owned socket with
+  `daemon::tcp_listener(socket.into())`. The function consumes the descriptor
+  and closes it on error. For raw descriptors from `listen_fds()`, establish
+  exclusive ownership before calling `OwnedFd::from_raw_fd` once per descriptor.
+  See the [socket activation example](https://github.com/codyps/rust-systemd/blob/systemd-0.12.0/examples/socket-activation.rs)
+  ([#385](https://github.com/codyps/rust-systemd/pull/385)).
+- If you use `Id128::as_raw()` or `as_raw_mut()` with a direct dependency on
+  `libsystemd-sys`, update it to 0.11. The raw ID is now a union to match
+  the native alignment and ARM calling convention. Use `as_bytes()` or
+  `as_bytes_mut()` on the raw ID for safe byte access. The high-level
+  `Id128::as_bytes()` API is unchanged
+  ([#387](https://github.com/codyps/rust-systemd/pull/387)).
 
-### Fixed
+### D-Bus fixes
 
-- [**breaking**] match the native sd_id128_t union and ARM calling convention
-- initialize the message output of BusRef::process
-- [**breaking**] require an owned fd in daemon::tcp_listener
-- *(bus)* bound native references on unpatched libsystemd
-
-### Other
-
-- Merge main into #377 and keep sd-bus reference accounting private
-- *(deps)* bump libc from 0.2.191 to 0.2.192
-- Merge pull request #378 from codyps/dependabot/cargo/memchr-2.8.4
-- *(deps)* bump serde from 1.0.229 to 1.0.230
-- *(deps)* bump memchr from 2.8.3 to 2.8.4
-- *(deps)* bump log from 0.4.34 to 0.4.35
-- use main as the default branch
-
-### Fixed
-
-- Bound native references acquired through `Bus` and `Message` to mitigate
-  reference-count overflow on older libraries ([#376](https://github.com/codyps/rust-systemd/issues/376)).
-  The [D-Bus reference limits](README.md#d-bus-reference-limits) apply to live
-  handles and cumulative `ForeignType::into_ptr()` transfers. Use `as_ptr()`
-  for borrowing. Packagers that guarantee checked native reference counts
-  at runtime can [disable both limits](README.md#packager-override-for-checked-sd-bus-reference-counts).
+- `BusRef::process` and `process_priority` now return `Ok(Some(None))` when
+  libsystemd reports progress without writing a message pointer. This avoids
+  reading uninitialized memory when a pending call fails during disconnect
+  ([#384](https://github.com/codyps/rust-systemd/pull/384)).
+- To mitigate [native reference-count overflow](https://github.com/codyps/rust-systemd/issues/376),
+  `Bus` and `Message` share a default limit of 1,048,576 live handles per
+  crate instance. Dropping a handle frees capacity. Forgetting one keeps its
+  slot. At the limit, fallible acquisitions report `EOVERFLOW`, while cloning,
+  `to_owned()` and raw imports panic.
+- `ForeignType::into_ptr()` has a separate limit of 268,435,456 transfers
+  over the lifetime of the crate instance. Even balanced transfers count
+  because Rust cannot track native releases or identify reimports. Further
+  exports panic. Use `as_ptr()` for borrowing, which consumes no transfer
+  capacity. Packagers can [disable both limits](https://github.com/codyps/rust-systemd/blob/systemd-0.12.0/README.md#packager-override-for-checked-sd-bus-reference-counts)
+  only if every runtime library provides the overflow checks in libsystemd 263
+  or equivalent protection ([#377](https://github.com/codyps/rust-systemd/pull/377)).
 
 ## [0.11.1](https://github.com/codyps/rust-systemd/compare/systemd-0.11.0...systemd-0.11.1) - 2026-10-28
 
