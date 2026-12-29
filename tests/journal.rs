@@ -391,6 +391,20 @@ fn fixture_boot_id() -> id128::Id128 {
 }
 
 #[test]
+#[cfg(feature = "systemd_v240")]
+fn journal_can_move_between_threads() {
+    let mut journal = fixture_journal();
+    assert_eq!(journal.next().unwrap(), 1);
+    std::thread::spawn(move || {
+        assert_eq!(journal.next().unwrap(), 1);
+        let message = journal.get_data("MESSAGE").unwrap().unwrap();
+        assert_eq!(message.value(), Some(&b"second fixture entry"[..]));
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn finite_wait_timeouts_return_overflow_errors() {
     let mut journal = fixture_journal();
     for timeout in [

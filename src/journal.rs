@@ -1,5 +1,7 @@
 use super::{free_cstring, usec_from_duration, Result};
 use crate::ffi::const_iovec;
+#[cfg(feature = "systemd_v240")]
+use crate::ffi::id128::{sd_id128_get_boot_app_specific, sd_id128_t};
 use crate::ffi::journal as ffi;
 use crate::ffi_result_with_context as ffi_result;
 use crate::id128::Id128;
@@ -274,13 +276,26 @@ foreign_type! {
     ///
     /// Supports read, next, previous, and seek operations.
     ///
-    /// Note that the `Journal` is not `Send` nor `Sync`: it cannot be used in any thread other
-    /// than the one which creates it.
+    /// With the `systemd_v240` feature, a `Journal` is `Send` and can be moved to another thread.
+    /// Without it, it can only be used in the thread which creates it. It is never `Sync`.
     pub unsafe type Journal {
         type CType = ffi::sd_journal;
         fn drop = ffi::sd_journal_close;
     }
 }
+
+// SAFETY: sd_journal_open(3) allows different threads to use the same journal at
+// different times. That requires v240: older versions allocate parts of a journal
+// from a global pool that only the main thread may use.
+#[cfg(feature = "systemd_v240")]
+#[cfg_attr(feature = "unstable-doc-cfg", doc(cfg(feature = "systemd_v240")))]
+unsafe impl Send for Journal {}
+
+// Added in v240, so the program does not start with an older libsystemd.
+#[cfg(feature = "systemd_v240")]
+#[used]
+static REQUIRE_V240: unsafe extern "C" fn(sd_id128_t, *mut sd_id128_t) -> c_int =
+    sd_id128_get_boot_app_specific;
 
 /// A (name, value) pair formatted as a "NAME=value" byte string
 ///
