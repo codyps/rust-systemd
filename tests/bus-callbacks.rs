@@ -251,6 +251,25 @@ fn machine_connections() {
     // @.host selects this host and our current user. The subprocess points
     // its system-bus address at the private daemon, so no container or root
     // privileges are needed and the real host bus is never contacted.
+    // libsystemd 239 rejects the @.host syntax. Check the wrapper against
+    // the native result before testing successful round trips.
+    let host = CString::new("@.host").unwrap();
+    let mut native = std::ptr::null_mut();
+    // SAFETY: host is NUL-terminated and native is a valid output pointer.
+    let result =
+        unsafe { libsystemd_sys::bus::sd_bus_open_system_machine(&mut native, host.as_ptr()) };
+    if result == -libc::EINVAL {
+        let error = bus::Bus::open_system_machine("@.host").err().unwrap();
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+        return;
+    }
+    assert!(
+        result >= 0,
+        "sd_bus_open_system_machine returned {}",
+        result
+    );
+    // SAFETY: a successful open returned one owned reference.
+    unsafe { libsystemd_sys::bus::sd_bus_unref(native) };
     let default = bus::Bus::default_system().unwrap();
     let mut names = vec![default.unique_name().unwrap().to_bytes().to_vec()];
     fn check<'a>(machine: impl systemd::CStrArgument<'a>, names: &mut Vec<Vec<u8>>) {
