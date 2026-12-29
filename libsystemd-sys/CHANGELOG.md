@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/codyps/rust-systemd/compare/libsystemd-sys-0.10.0...libsystemd-sys-0.11.0) - 2026-12-29
+
+### Breaking changes and migration
+
+- `sd_id128_t` is now a `#[repr(C)]` union matching the native `bytes` and
+  `qwords` fields. This fixes alignment for IDs written through pointers and
+  argument passing on 32-bit ARM in `sd_journal_seek_monotonic_usec` and
+  `sd_journal_get_cutoff_monotonic_usec`
+  ([#386](https://github.com/codyps/rust-systemd/pull/386),
+  [#387](https://github.com/codyps/rust-systemd/pull/387)).
+- Reading a union field directly requires `unsafe`. Replace `&id.bytes` with
+  `id.as_bytes()` and `&mut id.bytes` with `id.as_bytes_mut()`. To copy the
+  array, use `*id.as_bytes()`. Construction with `sd_id128_t { bytes }` and
+  byte-wise equality and ordering are unchanged.
+
 ## [0.10.0](https://github.com/codyps/rust-systemd/compare/libsystemd-sys-0.9.4...libsystemd-sys-0.10.0) - 2026-10-28
 
 ### Breaking changes and migration
