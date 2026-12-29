@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [0.12.1](https://github.com/codyps/rust-systemd/compare/systemd-0.12.0...systemd-0.12.1) - 2026-12-29
+
+### Added
+
+- *(journal)* borrow the poll fd as BorrowedFd
+
+### Fixed
+
+- *(journal)* limit the number of fields passed to sd_journal_sendv
+- *(bus)* replace invalid UTF-8 in error messages
+- *(bus)* handle EL8's backported vtable stride on 64-bit targets
+- *(bus)* validate C string payloads before appending on older libsystemd
+
+### Other
+
+- Merge pull request #394 from memark/journal-send-limit
+
 ## [0.12.0](https://github.com/codyps/rust-systemd/compare/systemd-0.11.1...systemd-0.12.0) - 2026-12-29
 
 ### Breaking changes and migration
