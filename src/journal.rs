@@ -14,7 +14,7 @@ use std::convert::TryInto;
 use std::io::ErrorKind::InvalidData;
 use std::mem::MaybeUninit;
 use std::os::raw::c_void;
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd};
 use std::{fmt, io, ptr, result, slice, time};
 
 fn collect_and_send<'a>(args: impl Iterator<Item = &'a str>) -> Result<()> {
@@ -845,6 +845,16 @@ impl JournalRef {
         )
     }
 
+    /// Like [`Self::fd`], but borrows the file descriptor from the journal.
+    #[inline]
+    pub fn borrow_fd(&self) -> Result<BorrowedFd<'_>> {
+        let fd = self.fd()?;
+        // SAFETY: libsystemd keeps this descriptor open until sd_journal_close,
+        // which only runs when the journal is dropped, so not while borrowed.
+        // This is not documented, but holds in the source of v239 and v258.
+        Ok(unsafe { BorrowedFd::borrow_raw(fd) })
+    }
+
     /// Returns the total disk space used by journal files currently accessible
     /// through this `Journal` handle, in bytes.
     ///
@@ -1490,6 +1500,13 @@ impl AsRawFd for JournalRef {
     #[inline]
     fn as_raw_fd(&self) -> c_int {
         self.fd().unwrap()
+    }
+}
+
+impl AsFd for JournalRef {
+    #[inline]
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.borrow_fd().unwrap()
     }
 }
 
