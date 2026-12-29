@@ -171,7 +171,8 @@ fn remote_connection_errors_preserve_native_errors_and_reject_nuls() {
     use std::ffi::{CStr, CString};
     use systemd::CStrArgument;
 
-    // Native parsing rejects these before trying to launch SSH or connect.
+    // Older libsystemd (including 239) defers validation to the SSH
+    // transport. Only compare immediate errors when native parsing fails.
     for invalid in ["[invalid", "user@", "user@@host", "host:123invalid/guest"] {
         let c_string = CString::new(invalid).unwrap();
         let mut native = std::ptr::null_mut();
@@ -184,7 +185,7 @@ fn remote_connection_errors_preserve_native_errors_and_reject_nuls() {
                 libsystemd_sys::bus::sd_bus_close(native);
                 libsystemd_sys::bus::sd_bus_unref(native);
             }
-            panic!("invalid remote specification unexpectedly succeeded");
+            continue;
         }
         fn check<'a>(host: impl CStrArgument<'a>, expected: i32) {
             let error = bus::Bus::open_system_remote(host).err().unwrap();

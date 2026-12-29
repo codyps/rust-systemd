@@ -141,8 +141,15 @@ fn test_get_sessions() {
         // We can't assume any particular number of sessions, but the call should succeed
         println!("Found {} sessions", session_list.len());
     } else {
-        // Without systemd, this should fail gracefully
-        assert!(sessions.is_err());
+        // Containers can have an empty /run/systemd/sessions directory
+        // even when systemd is not PID 1. Match the native count or errno.
+        // SAFETY: a null output requests only the session count.
+        let count = unsafe { libsystemd_sys::login::sd_get_sessions(std::ptr::null_mut()) };
+        if count < 0 {
+            assert_eq!(sessions.unwrap_err().raw_os_error(), Some(-count));
+        } else {
+            assert_eq!(sessions.unwrap().len(), count as usize);
+        }
     }
 }
 
