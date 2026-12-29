@@ -50,7 +50,7 @@
 
 //! # Owned reference limit
 //!
-//! By default, [`Bus`](crate::bus::Bus) and [`Message`](crate::bus::Message) share a limit
+//! [`Bus`](crate::bus::Bus) and [`Message`](crate::bus::Message) share a limit
 //! of 1,048,576 owned references across all threads using this instance of
 //! the crate. An owned message reference can also hold a native bus reference.
 //! Fallible operations that acquire an owned reference return `EOVERFLOW`
@@ -58,33 +58,21 @@
 //! synchronous call, which reserve room for a possible returned message.
 //! [`Clone::clone`] and [`ToOwned::to_owned`] panic at the limit.
 //!
-//! Dropping a handle releases capacity. Forgetting it keeps the reference charged.
-//! Borrow the native pointer with `as_ptr()`. To transfer ownership, use
-//! `into_raw()` and retain the returned token. If native code gives the
-//! reference back, call `unsafe { token.reclaim() }`. If native code releases
-//! it, call `unsafe { token.released() }` after that release completes.
-//! In the default configuration, dropping or forgetting the token keeps the reservation charged.
+//! Forgetting a handle keeps its reservation. Raw imports via
+//! [`foreign_types::ForeignType::from_ptr`] consume a new reservation and
+//! panic after releasing the supplied reference if the limit is reached.
 //!
-//! ```no_run
-//! use systemd::bus::Bus;
-//! let bus = Bus::default_user()?;
-//! let (ptr, transfer) = bus.into_raw();
-//! unsafe {
-//!     libsystemd_sys::bus::sd_bus_unref(ptr);
-//!     transfer.released();
-//! }
-//! # Ok::<(), systemd::Error>(())
-//! ```
+//! [`foreign_types::ForeignType::into_ptr`] has a separate lifetime limit of
+//! 268,435,456 exports per crate instance, shared by both types. Further
+//! exports panic and drop the consumed handle. Ordinary Rust acquisitions
+//! still work within the live limit. Rust cannot observe native releases
+//! or identify reimports, so neither refunds a transfer. Borrow with
+//! `as_ptr()` when possible.
 //!
-//! By default, both owned types require a token for raw ownership transfer.
-//! Packagers can also enable [`foreign_types::ForeignType::into_ptr`] by compiling
-//! this crate with `--cfg rust_systemd_assume_checked_bus_refcounts`. This
-//! disables the Rust counter and its limit. The native library enforces overflow
-//! protection. Tracked transfers keep the same ownership contract. The packager
-//! must guarantee that every runtime libsystemd or libelogind preserves ownership
-//! or stops before overflow on every bus and message reference increment,
-//! including those performed internally and after a library replacement.
-//! See the [upstream fix](https://github.com/systemd/systemd/commit/454a9cab0ab7f6f76823aab48d1bfae60643b797).
+//! These limits only bound references acquired through this crate instance.
+//! They also apply on patched libraries. Prefer libraries with the
+//! [native overflow checks](https://github.com/systemd/systemd/commit/454a9cab0ab7f6f76823aab48d1bfae60643b797)
+//! for protection across all callers.
 
 // Persistent issues:
 //
@@ -1213,10 +1201,9 @@ unsafe fn float_userdata_slot<F>(
 guarded_foreign_type!(
     /// An owned D-Bus connection. Clones share the native connection.
     ///
-    /// By default, cloning panics at the shared [owned reference limit](crate::bus#owned-reference-limit).
+    /// Cloning panics at the shared [owned reference limit](crate::bus#owned-reference-limit).
     Bus,
     BusRef,
-    BusTransfer,
     ffi::bus::sd_bus,
     ffi::bus::sd_bus_ref,
     ffi::bus::sd_bus_unref
@@ -1526,13 +1513,12 @@ impl BusRef {
     #[inline]
     pub fn process(&mut self) -> super::Result<Option<Option<Message>>> {
         let permit = ReferencePermit::reserve("sd_bus_process")?;
-        let mut b = MaybeUninit::uninit();
+        let mut b = ptr::null_mut();
         let r = ffi_result(
-            unsafe { ffi::bus::sd_bus_process(self.as_ptr(), b.as_mut_ptr()) },
+            unsafe { ffi::bus::sd_bus_process(self.as_ptr(), &mut b) },
             "sd_bus_process",
         )?;
         if r > 0 {
-            let b = unsafe { b.assume_init() };
             if b.is_null() {
                 Ok(Some(None))
             } else {
@@ -1552,15 +1538,12 @@ impl BusRef {
         max_priority: i64,
     ) -> super::Result<Option<Option<Message>>> {
         let permit = ReferencePermit::reserve("sd_bus_process_priority")?;
-        let mut b = MaybeUninit::uninit();
+        let mut b = ptr::null_mut();
         let r = ffi_result(
-            unsafe {
-                ffi::bus::sd_bus_process_priority(self.as_ptr(), max_priority, b.as_mut_ptr())
-            },
+            unsafe { ffi::bus::sd_bus_process_priority(self.as_ptr(), max_priority, &mut b) },
             "sd_bus_process_priority",
         )?;
         if r > 0 {
-            let b = unsafe { b.assume_init() };
             if b.is_null() {
                 Ok(Some(None))
             } else {
@@ -2009,10 +1992,9 @@ impl Track {
 guarded_foreign_type!(
     /// An owned D-Bus message. Clones share the native message.
     ///
-    /// By default, cloning panics at the shared [owned reference limit](crate::bus#owned-reference-limit).
+    /// Cloning panics at the shared [owned reference limit](crate::bus#owned-reference-limit).
     Message,
     MessageRef,
-    MessageTransfer,
     ffi::bus::sd_bus_message,
     ffi::bus::sd_bus_message_ref,
     ffi::bus::sd_bus_message_unref

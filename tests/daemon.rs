@@ -1,5 +1,6 @@
 extern crate systemd;
 
+use std::net::{TcpListener, TcpStream};
 use systemd::daemon;
 
 #[test]
@@ -31,4 +32,21 @@ fn test_notify() {
     );
     assert!(result.is_ok());
     assert!(!result.ok().unwrap()); // should fail, since this is not systemd-launched.
+}
+
+#[test]
+fn tcp_listener_takes_over_a_listening_socket() {
+    let original = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = original.local_addr().unwrap();
+    let listener = daemon::tcp_listener(original.into()).unwrap();
+    assert_eq!(listener.local_addr().unwrap(), address);
+    TcpStream::connect(address).unwrap();
+}
+
+#[test]
+fn tcp_listener_rejects_other_descriptors() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let error = daemon::tcp_listener(stream.into()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
 }

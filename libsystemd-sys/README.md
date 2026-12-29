@@ -31,6 +31,10 @@ Base APIs require systemd 233 or equivalent capabilities from libelogind.
 
 ## Parse a systemd ID
 
+`sd_id128_t` is a C union. Use `id.as_bytes()` or `id.as_bytes_mut()` for safe
+access in place of borrowing `id.bytes` directly. Construction with
+`sd_id128_t { bytes }` and byte-wise comparisons still work.
+
 Provide valid storage and check the native return code before using the output:
 
 ```rust
@@ -45,7 +49,7 @@ fn main() -> io::Result<()> {
     if result < 0 {
         return Err(io::Error::from_raw_os_error(-result));
     }
-    assert_eq!(id.bytes[0], 0x01);
+    assert_eq!(id.as_bytes()[0], 0x01);
     Ok(())
 }
 ```

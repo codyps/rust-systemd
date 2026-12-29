@@ -1,43 +1,52 @@
-// Default builds count the permit until the wrapper or native recipient
-// releases the reference. With checked native refcounts it has no drop glue.
-pub(super) struct ReferencePermit(());
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-#[cfg(rust_systemd_assume_checked_bus_refcounts)]
-impl ReferencePermit {
-    #[inline]
-    pub(super) fn reserve(_: &'static str) -> crate::Result<Self> {
-        Ok(Self(()))
+// Each message reference can also hold a bus reference. Charge both kinds
+// together, even across threads. The two limits combined leave over 93% of
+// a 32-bit unsigned counter for native code and other copies of the crate.
+const LIVE_LIMIT: usize = 1 << 20;
+const EXPORT_LIMIT: usize = 1 << 28;
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+pub(super) static EXPORTS: AtomicUsize = AtomicUsize::new(0);
+
+// Only the counts are shared. The counters never publish object contents.
+fn increment(counter: &AtomicUsize, limit: usize) -> bool {
+    let mut count = counter.load(Relaxed);
+    while count < limit {
+        match counter.compare_exchange_weak(count, count + 1, Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(current) => count = current,
+        }
     }
+    false
 }
 
-#[cfg(not(rust_systemd_assume_checked_bus_refcounts))]
-mod accounting {
-    use super::ReferencePermit;
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+// Reserve before calling C. An error or a successful call returning no
+// handle drops the permit. Otherwise it lives until after the native unref.
+pub(super) struct ReferencePermit(());
 
-    // Both handle types share a budget because an owned message reference can
-    // also hold a bus reference. Leave most of the native unsigned counter range
-    // available to libsystemd for references held during dispatch, in queues, etc.
-    const LIMIT: usize = 1 << 20;
-    static REFERENCES: AtomicUsize = AtomicUsize::new(0);
-
-    impl ReferencePermit {
-        pub(in crate::bus) fn reserve(operation: &'static str) -> crate::Result<Self> {
-            let mut count = REFERENCES.load(Relaxed);
-            while count < LIMIT {
-                match REFERENCES.compare_exchange_weak(count, count + 1, Relaxed, Relaxed) {
-                    Ok(_) => return Ok(Self(())),
-                    Err(current) => count = current,
-                }
-            }
+impl ReferencePermit {
+    pub(super) fn reserve(operation: &'static str) -> crate::Result<Self> {
+        if increment(&LIVE, LIVE_LIMIT) {
+            Ok(Self(()))
+        } else {
             Err(crate::Error::from_raw_os_error(libc::EOVERFLOW).with_operation(operation))
         }
     }
 
-    impl Drop for ReferencePermit {
-        fn drop(&mut self) {
-            REFERENCES.fetch_sub(1, Relaxed);
-        }
+    pub(super) fn export(&self, exports: &AtomicUsize) {
+        // Charge the export first. On panic the original handle still drops
+        // normally. On success into_ptr forgets it, so return its live slot here.
+        assert!(
+            increment(exports, EXPORT_LIMIT),
+            "sd-bus raw transfer limit reached"
+        );
+        LIVE.fetch_sub(1, Relaxed);
+    }
+}
+
+impl Drop for ReferencePermit {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, Relaxed);
     }
 }
 
@@ -45,14 +54,15 @@ pub(super) fn reference_limit_reached() -> ! {
     panic!("sd-bus reference limit reached");
 }
 
-// The same wrapper and transfer token serve both accounting configurations.
+// foreign_type! cannot intercept raw imports or exports. Keep the same
+// transparent pointer representation and trait implementations.
 macro_rules! guarded_foreign_type {
-    ($(#[$doc:meta])* $owned:ident, $borrowed:ident, $transfer:ident, $raw:ty, $add_ref:path, $unref:path) => {
+    ($(#[$doc:meta])* $owned:ident, $borrowed:ident, $raw:ty, $add_ref:path, $unref:path) => {
         $(#[$doc])*
         #[repr(transparent)]
         pub struct $owned {
             raw: std::ptr::NonNull<$raw>,
-            _permit: ReferencePermit,
+            permit: ReferencePermit,
         }
 
         #[doc = concat!("A borrowed reference to a [`", stringify!($owned), "`].")]
@@ -63,7 +73,7 @@ macro_rules! guarded_foreign_type {
             unsafe fn from_reserved_ptr(raw: *mut $raw, permit: ReferencePermit) -> Self {
                 Self {
                     raw: std::ptr::NonNull::new(raw).expect("sd-bus returned a null reference"),
-                    _permit: permit,
+                    permit,
                 }
             }
 
@@ -78,26 +88,27 @@ macro_rules! guarded_foreign_type {
                 Ok(unsafe { Self::from_reserved_ptr(raw, permit) })
             }
 
-            /// Borrows the native pointer for the lifetime of this handle.
-            pub fn as_ptr(&self) -> *mut $raw {
+            fn export(self, exports: &std::sync::atomic::AtomicUsize) -> *mut $raw {
+                let raw = self.raw.as_ptr();
+                self.permit.export(exports);
+                std::mem::forget(self);
+                raw
+            }
+        }
+
+        unsafe impl foreign_types::ForeignType for $owned {
+            type CType = $raw;
+            type Ref = $borrowed;
+
+            fn as_ptr(&self) -> *mut $raw {
                 self.raw.as_ptr()
             }
 
-            /// Transfers one owned native reference together with its transfer token.
-            /// Keep the token until native code returns ownership or releases the reference.
-            pub fn into_raw(self) -> (*mut $raw, $transfer) {
-                (self.as_ptr(), $transfer(std::mem::ManuallyDrop::new(self)))
+            fn into_ptr(self) -> *mut $raw {
+                self.export(&reference::EXPORTS)
             }
 
-            /// Imports an independently owned native reference.
-            /// To recover an exported handle, use its transfer token's `reclaim` method.
-            ///
-            /// # Panics
-            /// At the default Rust reference limit, releases the supplied reference and panics.
-            ///
-            /// # Safety
-            /// The caller must transfer one valid owned reference to this library.
-            pub unsafe fn from_ptr(raw: *mut $raw) -> Self {
+            unsafe fn from_ptr(raw: *mut $raw) -> Self {
                 let permit = match ReferencePermit::reserve(concat!(stringify!($owned), "::from_ptr")) {
                     Ok(permit) => permit,
                     Err(_) => {
@@ -107,51 +118,6 @@ macro_rules! guarded_foreign_type {
                     }
                 };
                 unsafe { Self::from_reserved_ptr(raw, permit) }
-            }
-        }
-
-        #[doc = concat!("Tracks an owned native reference exported by [`", stringify!($owned), "::into_raw`].")]
-        ///
-        /// Dropping or forgetting this token leaves the native reference with its
-        /// recipient. In the default configuration its Rust reservation stays charged.
-        #[must_use = "keep the token to reclaim ownership or confirm native release"]
-        pub struct $transfer(std::mem::ManuallyDrop<$owned>);
-
-        impl $transfer {
-            /// Restores the Rust handle without acquiring another native reference.
-            ///
-            /// # Safety
-            /// The caller must own the exported reference again. The native recipient
-            /// must have returned it without releasing it or retaining ownership of it.
-            pub unsafe fn reclaim(self) -> $owned {
-                std::mem::ManuallyDrop::into_inner(self.0)
-            }
-
-            /// Confirms that the native recipient released this reference. This returns
-            /// capacity when Rust reference accounting is enabled.
-            ///
-            /// # Safety
-            /// Native code must have actually released this specific reference.
-            /// Transferring it to another owner or calling an unref that did nothing
-            /// leaves the reference outstanding.
-            /// Confirming release early can allow a native reference counter to overflow.
-            pub unsafe fn released(mut self) {
-                // Drop only the permit. Native code has already run the unref.
-                unsafe { std::ptr::drop_in_place(&mut self.0._permit) };
-            }
-        }
-
-        #[cfg(rust_systemd_assume_checked_bus_refcounts)]
-        unsafe impl foreign_types::ForeignType for $owned {
-            type CType = $raw;
-            type Ref = $borrowed;
-
-            unsafe fn from_ptr(raw: *mut $raw) -> Self {
-                unsafe { Self::from_ptr(raw) }
-            }
-
-            fn as_ptr(&self) -> *mut $raw {
-                Self::as_ptr(self)
             }
         }
 
@@ -223,3 +189,36 @@ macro_rules! guarded_foreign_type {
 }
 
 pub(super) use guarded_foreign_type;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::Bus;
+    use foreign_types::ForeignType;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[test]
+    fn exhausted_exports_leave_rust_handles_usable() {
+        // Use a local counter so other tests can export concurrently.
+        let exports = AtomicUsize::new(EXPORT_LIMIT - 2);
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: sd_bus_new writes a fresh owned reference on success.
+        let bus = unsafe {
+            assert!(ffi::bus::sd_bus_new(&mut raw) >= 0);
+            Bus::from_ptr(raw)
+        };
+        // SAFETY: Each export owns one reference. Release the first in C
+        // and return the second to Rust. Neither refunds an export.
+        unsafe {
+            ffi::bus::sd_bus_unref(bus.clone().export(&exports));
+            drop(Bus::from_ptr(bus.clone().export(&exports)));
+        }
+        let panic = catch_unwind(AssertUnwindSafe(|| bus.clone().export(&exports))).unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"sd-bus raw transfer limit reached")
+        );
+        assert_eq!(exports.load(Relaxed), EXPORT_LIMIT);
+        assert_eq!(bus.clone().as_ptr(), bus.as_ptr());
+    }
+}

@@ -12,8 +12,7 @@ use libc::{SOCK_DGRAM, SOCK_RAW, SOCK_STREAM};
 use std::ffi::{CStr, CString};
 use std::io::ErrorKind;
 use std::net::TcpListener;
-use std::os::unix::io::FromRawFd;
-use std::os::unix::io::RawFd as Fd;
+use std::os::unix::io::{AsRawFd, OwnedFd, RawFd as Fd};
 use std::ptr;
 use std::ptr::null;
 
@@ -393,9 +392,9 @@ pub fn is_socket_inet(
     Ok(result != 0)
 }
 
-pub fn tcp_listener(fd: Fd) -> Result<TcpListener> {
+pub fn tcp_listener(fd: OwnedFd) -> Result<TcpListener> {
     if !is_socket_inet(
-        fd,
+        fd.as_raw_fd(),
         None,
         Some(SocketType::Stream),
         Listening::IsListening,
@@ -406,7 +405,7 @@ pub fn tcp_listener(fd: Fd) -> Result<TcpListener> {
             "Socket type was not as expected",
         ))
     } else {
-        Ok(unsafe { TcpListener::from_raw_fd(fd) })
+        Ok(TcpListener::from(fd))
     }
 }
 

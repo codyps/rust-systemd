@@ -1,5 +1,6 @@
 #![cfg(feature = "bus")]
 
+use foreign_types::ForeignType;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -312,19 +313,6 @@ fn independent_connections() {
     }
 }
 
-#[cfg(not(rust_systemd_assume_checked_bus_refcounts))]
-#[test]
-fn bare_ownership_transfers_are_unavailable() {
-    // The marker is uniquely inferable only while the type lacks ForeignType.
-    trait Check<Marker> {
-        fn check() {}
-    }
-    impl<T> Check<()> for T {}
-    impl<T: foreign_types::ForeignType> Check<u8> for T {}
-    <bus::Bus as Check<_>>::check();
-    <bus::Message as Check<_>>::check();
-}
-
 const RUST_REFERENCE_LIMIT: usize = 1 << 20;
 
 fn reference_limit() {
@@ -338,57 +326,20 @@ fn reference_limit() {
             bus::Message::from_ptr(libsystemd_sys::bus::sd_bus_message_ref(message.as_ptr()));
         assert_eq!(imported.as_ptr(), message.as_ptr());
     }
-    // Each native handoff runs more times than the shared budget allows live handles.
-    // Rust retains the original bus and message throughout.
-    for _ in 0..=RUST_REFERENCE_LIMIT {
-        let (ptr, token) = bus.clone().into_raw();
+    // More balanced transfers than the live limit must still leave every
+    // live slot available. Both types retain their ForeignType contract.
+    for _ in 0..=RUST_REFERENCE_LIMIT / 2 {
+        // SAFETY: Each into_ptr transfers one owned reference.
         unsafe {
-            libsystemd_sys::bus::sd_bus_unref(ptr);
-            token.released();
-        }
-        let (ptr, token) = message.clone().into_raw();
-        unsafe {
-            libsystemd_sys::bus::sd_bus_message_unref(ptr);
-            token.released();
+            libsystemd_sys::bus::sd_bus_unref(bus.clone().into_ptr());
+            let raw = message.clone().into_ptr();
+            assert_eq!(raw, message.as_ptr());
+            drop(bus::Message::from_ptr(raw));
         }
     }
     check_limit(bus, message);
 }
 
-#[cfg(rust_systemd_assume_checked_bus_refcounts)]
-fn check_limit(mut bus: bus::Bus, mut message: bus::Message) {
-    use foreign_types::ForeignType;
-
-    fn round_trip<T: ForeignType>(handle: T) -> T {
-        let borrowed = handle.as_ptr();
-        let owned = handle.into_ptr();
-        assert_eq!(borrowed, owned);
-        unsafe { T::from_ptr(owned) }
-    }
-
-    // Keep more handles live at once than the default Rust budget permits.
-    let handles = vec![message.clone(); RUST_REFERENCE_LIMIT + 1];
-    assert_eq!(round_trip(bus.clone()).as_ptr(), bus.as_ptr());
-    assert_eq!(round_trip(message.clone()).as_ptr(), message.as_ptr());
-    for _ in 0..=RUST_REFERENCE_LIMIT {
-        unsafe {
-            libsystemd_sys::bus::sd_bus_unref(bus.clone().into_ptr());
-            libsystemd_sys::bus::sd_bus_message_unref(message.clone().into_ptr());
-        }
-    }
-    let (ptr, token) = bus.clone().into_raw();
-    assert_eq!(unsafe { token.reclaim() }.as_ptr(), ptr);
-    let (ptr, token) = message.clone().into_raw();
-    assert_eq!(unsafe { token.reclaim() }.as_ptr(), ptr);
-
-    let shared = bus::Bus::default_user().unwrap();
-    assert_eq!(shared.as_ptr(), bus.as_ptr());
-    pump(&mut bus);
-    assert!(message.call(1_000_000).unwrap().sender().is_some());
-    drop(handles);
-}
-
-#[cfg(not(rust_systemd_assume_checked_bus_refcounts))]
 fn check_limit(mut bus: bus::Bus, mut message: bus::Message) {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -453,26 +404,6 @@ fn check_limit(mut bus: bus::Bus, mut message: bus::Message) {
 
     // A forgotten clone retains its charge across both types.
     std::mem::forget(message.clone());
-    overflow(bus::Bus::default_user(), "sd_bus_default_user");
-
-    // Ownership can also come back while the budget is full.
-    let (raw, token) = handles.pop().unwrap().into_raw();
-    assert_eq!(raw, bus.as_ptr());
-    overflow(bus::Bus::default_user(), "sd_bus_default_user");
-    let returned = unsafe { token.reclaim() };
-    assert_eq!(returned.as_ptr(), raw);
-    drop(returned);
-
-    let (raw, token) = message.clone().into_raw();
-    let returned = unsafe { token.reclaim() };
-    assert_eq!(returned.as_ptr(), raw);
-    drop(returned);
-
-    // Losing the token leaves capacity charged, even after native release.
-    {
-        let (raw, _lost_token) = bus.clone().into_raw();
-        unsafe { libsystemd_sys::bus::sd_bus_unref(raw) };
-    }
     overflow(bus::Bus::default_user(), "sd_bus_default_user");
 
     drop(handles.pop());
@@ -541,7 +472,72 @@ fn flush_and_close() {
     receiver.close();
 }
 
+fn failed_call_after_disconnect(prioritized: bool) {
+    // This case ends its bus, so it cannot share the parent's.
+    let (daemon, address) = PrivateBus::start();
+    std::env::set_var("DBUS_SESSION_BUS_ADDRESS", address);
+    let mut client = bus::Bus::open_user().unwrap();
+    let silent = bus::Bus::open_user().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    client
+        .new_method_call(
+            silent.unique_name().unwrap(),
+            "/org/example/Test",
+            "org.example.Test",
+            "NeverAnswered",
+        )
+        .unwrap()
+        .call_async(
+            move |message| {
+                assert!(message.error().is_some());
+                observed.fetch_add(1, Ordering::SeqCst);
+                Err(bus::Error::new("org.example.Failed", None::<&str>).unwrap())
+            },
+            0,
+        )
+        .unwrap();
+    client.flush().unwrap();
+    drop(daemon);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let progress = if prioritized {
+            client.process_priority(0).unwrap()
+        } else {
+            client.process().unwrap()
+        };
+        if calls.load(Ordering::SeqCst) == 1 {
+            // The failed callback is progress, but there is no message to return.
+            assert!(matches!(progress, Some(None)));
+            break;
+        }
+        assert!(Instant::now() < deadline, "pending call was not failed");
+        if progress.is_none() {
+            client.wait(Some(Duration::from_millis(10))).unwrap();
+        }
+    }
+}
+
 struct PrivateBus(Child);
+
+impl PrivateBus {
+    fn start() -> (Self, String) {
+        let child = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("install dbus-daemon to run the private-bus integration tests");
+        let mut bus = PrivateBus(child);
+        let mut address = String::new();
+        BufReader::new(bus.0.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        assert!(!address.is_empty(), "private bus failed to start");
+        (bus, address.trim().to_owned())
+    }
+}
 
 impl Drop for PrivateBus {
     fn drop(&mut self) {
@@ -572,23 +568,16 @@ fn callback_lifetimes_on_private_bus() {
             container_round_trip();
         } else if case == "persistent" {
             persistent_object();
+        } else if case == "call-disconnect" {
+            failed_call_after_disconnect(false);
+        } else if case == "call-disconnect-priority" {
+            failed_call_after_disconnect(true);
         } else {
             one_shot(&case);
         }
         return;
     }
-    let child = Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--print-address=1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("install dbus-daemon to run the private-bus integration tests");
-    let mut bus = PrivateBus(child);
-    let mut address = String::new();
-    BufReader::new(bus.0.stdout.take().unwrap())
-        .read_line(&mut address)
-        .unwrap();
-    assert!(!address.is_empty(), "private bus failed to start");
+    let (_bus, address) = PrivateBus::start();
     for case in [
         "connections",
         "reference-limit",
@@ -602,6 +591,8 @@ fn callback_lifetimes_on_private_bus() {
         "call-complete",
         "call-drop",
         "call-failed",
+        "call-disconnect",
+        "call-disconnect-priority",
         "name-complete",
         "name-drop",
         "name-failed",
@@ -609,7 +600,7 @@ fn callback_lifetimes_on_private_bus() {
         let bus_address = if case == "connection-errors" {
             "rust-systemd-invalid:"
         } else {
-            address.trim()
+            address.as_str()
         };
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
