@@ -2,7 +2,10 @@ use super::{c_char, c_int};
 
 /// Note: this is marked `Copy` because the libsystemd apis pass it by value without implying an
 /// ownership transfer.
+// The C type is a union that also contains `uint64_t qwords[2]`.
 #[repr(C)]
+#[cfg_attr(target_arch = "x86", repr(align(4)))]
+#[cfg_attr(not(target_arch = "x86"), repr(align(8)))]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct sd_id128_t {
     pub bytes: [u8; 16],
