@@ -32,6 +32,7 @@
 
 use std::io::Write;
 use std::net::TcpStream;
+use std::os::unix::io::{FromRawFd, OwnedFd};
 use systemd::daemon;
 
 fn handle_client(mut stream: TcpStream) {
@@ -44,7 +45,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         panic!("Must have exactly 1 fd to listen on, got {}", lfds.len());
     }
 
-    let listener = daemon::tcp_listener(lfds.iter().next().unwrap()).unwrap();
+    // SAFETY: systemd passed this open descriptor to the process, and nothing
+    // else in the process uses or closes it.
+    let fd = unsafe { OwnedFd::from_raw_fd(lfds.iter().next().unwrap()) };
+    let listener = daemon::tcp_listener(fd)?;
 
     // accept connections and process them serially
     for stream in listener.incoming() {
