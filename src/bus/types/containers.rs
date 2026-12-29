@@ -62,8 +62,11 @@ impl ToSdBusMessage for &str {
 }
 impl ToSdBusMessage for &CStr {
     fn to_message(&self, message: &mut MessageRef) -> crate::Result<()> {
-        // SAFETY: self is a live NUL-terminated C string. libsystemd validates
-        // D-Bus UTF-8 requirements and copies the value during this call.
+        // libsystemd 239 accepts non-UTF-8 strings, but even a locally sealed
+        // message can be read back as a borrowed Utf8CStr.
+        self.to_str()
+            .map_err(|_| crate::bus::invalid_argument("D-Bus strings must be UTF-8"))?;
+        // SAFETY: self is a live, NUL-terminated UTF-8 string copied by this call.
         unsafe { message.append_basic_raw(b's', self.as_ptr().cast()) }
     }
 }
