@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.12.1](https://github.com/codyps/rust-systemd/compare/systemd-0.12.0...systemd-0.12.1) - 2026-12-29
+
+### Added
+
+- *(journal)* borrow the poll fd as BorrowedFd
+
+### Fixed
+
+- *(bus)* replace invalid UTF-8 in error messages
+
 ## [0.12.0](https://github.com/codyps/rust-systemd/compare/systemd-0.11.1...systemd-0.12.0) - 2026-12-29
 
 ### Breaking changes and migration
