@@ -103,7 +103,7 @@ impl Entry {
 /// value from the supplied iterator, which is already inside the variant.
 /// Errors become D-Bus error replies. Callback panics become an `EIO` failure.
 ///
-/// This uses the v221 layout, which current libsystemd still accepts. Methods,
+/// This uses the v221 layout, with a fallback for the EL8 backport. Methods,
 /// properties and signals are introspected, with unnamed arguments. Argument
 /// names from the extended v242 layout are not currently supported.
 ///
@@ -280,13 +280,13 @@ impl Vtable {
         table.extend(self.entries.iter().map(Entry::raw));
         table.push(sd_bus_vtable::end());
         let registration = Box::into_raw(Box::new(Registration {
-            table,
+            table: Table::Legacy(table),
             definition: self,
         }));
         let mut slot = ptr::null_mut();
-        // SAFETY: registration owns the terminated table, all its strings, and
-        // callbacks. It stays live during registration and native error cleanup.
-        let result = crate::ffi_result_with_context(
+        let mut register = |registration: *mut Registration| {
+            // SAFETY: the boxed registration owns the terminated table, its
+            // strings and callbacks throughout registration and slot teardown.
             unsafe {
                 raw::sd_bus_add_object_vtable(
                     bus.as_ptr(),
@@ -296,10 +296,20 @@ impl Vtable {
                     (*registration).table.as_ptr(),
                     registration.cast(),
                 )
-            },
-            "sd_bus_add_object_vtable",
-        );
-        if let Err(error) = result {
+            }
+        };
+        let result = register(registration);
+        // EL8 backported argument names to v239, but still requires an
+        // exact element size. A failed registration retains no table or slot.
+        #[cfg(target_pointer_width = "64")]
+        let result = if result == -libc::EINVAL {
+            // SAFETY: registration is still exclusively owned by this call.
+            unsafe { (*registration).table = (*registration).table.extended() };
+            register(registration)
+        } else {
+            result
+        };
+        if let Err(error) = crate::ffi_result_with_context(result, "sd_bus_add_object_vtable") {
             drop(unsafe { Box::from_raw(registration) });
             return Err(error);
         }
@@ -314,8 +324,58 @@ fn invalid(error: impl std::fmt::Display) -> Error {
         .with_argument("member")
 }
 
+enum Table {
+    Legacy(Vec<sd_bus_vtable>),
+    #[cfg(target_pointer_width = "64")]
+    Extended(Vec<ExtendedEntry>),
+}
+
+// On EL8's 64-bit targets the method names pointer extends the union by
+// one word. Signal names occupy an already zeroed word in the legacy union.
+#[cfg(target_pointer_width = "64")]
+#[repr(C)]
+struct ExtendedEntry {
+    entry: sd_bus_vtable,
+    names: *const c_char,
+}
+
+impl Table {
+    fn as_ptr(&self) -> *const sd_bus_vtable {
+        match self {
+            Self::Legacy(entries) => entries.as_ptr(),
+            #[cfg(target_pointer_width = "64")]
+            Self::Extended(entries) => entries.as_ptr().cast(),
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn extended(&self) -> Self {
+        let Self::Legacy(entries) = self else {
+            unreachable!()
+        };
+        let mut table: Vec<_> = entries
+            .iter()
+            .cloned()
+            .map(|entry| ExtendedEntry {
+                entry,
+                names: ptr::null(),
+            })
+            .collect();
+        // SAFETY: the first entry is START. Its repr(C) union begins
+        // immediately after the u64 type/flags word and starts with size_t.
+        unsafe {
+            ptr::addr_of_mut!(table[0].entry)
+                .cast::<u64>()
+                .add(1)
+                .cast::<usize>()
+                .write(std::mem::size_of::<ExtendedEntry>());
+        }
+        Self::Extended(table)
+    }
+}
+
 struct Registration {
-    table: Vec<sd_bus_vtable>,
+    table: Table,
     definition: Vtable,
 }
 
