@@ -9,7 +9,8 @@ extern "C" {
     fn check_id(expected: *const u8, id: sd_id128_t, usec: u64) -> c_int;
 }
 
-fn main() {
+#[test]
+fn passes_id_by_value() {
     let bytes = *b"0123456789abcdef";
     let id = sd_id128_t { bytes };
     // SAFETY: expected points to 16 live bytes for the duration of the call.
