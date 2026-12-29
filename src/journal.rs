@@ -24,11 +24,19 @@ fn collect_and_send<'a>(args: impl Iterator<Item = &'a str>) -> Result<()> {
         .map(|x| unsafe { const_iovec::from_str(x) })
         .collect();
 
-    let iovecs_len: c_int = iovecs.len().try_into().map_err(|_| {
-        Error::from_raw_os_error(libc::EINVAL)
-            .with_operation("sd_journal_sendv")
-            .with_argument("args")
-    })?;
+    // sd_journal_sendv allocates stack memory for each field, so a large count
+    // can overflow the stack. It also passes at least two iovecs per field to
+    // the kernel, which accepts at most UIO_MAXIOV.
+    let iovecs_len = iovecs
+        .len()
+        .try_into()
+        .ok()
+        .filter(|len| *len <= libc::UIO_MAXIOV / 2)
+        .ok_or_else(|| {
+            Error::from_raw_os_error(libc::EINVAL)
+                .with_operation("sd_journal_sendv")
+                .with_argument("args")
+        })?;
 
     let result = unsafe { ffi::sd_journal_sendv(iovecs.as_ptr(), iovecs_len) };
     ffi_result(result, "sd_journal_sendv").map(|_| ())
