@@ -188,6 +188,60 @@ fn persistent_object() {
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
+struct PanicOnDrop(Arc<AtomicUsize>);
+
+impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        panic!("callback drop panic");
+    }
+}
+
+fn panicking_callbacks() {
+    let mut server = bus::Bus::default_system().unwrap();
+    let mut client = bus::Bus::default_user().unwrap();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let captured = PanicOnDrop(drops.clone());
+    server
+        .add_object("/org/example/Panic", move |_| {
+            let _keep_alive = &captured;
+            panic!("object callback panic")
+        })
+        .unwrap();
+    // The second round checks that both connections are still usable.
+    for _ in 0..2 {
+        let replies = Arc::new(AtomicUsize::new(0));
+        let observed = replies.clone();
+        client
+            .new_method_call(
+                server.unique_name().unwrap(),
+                "/org/example/Panic",
+                "org.example.Test",
+                "Ping",
+            )
+            .unwrap()
+            .call_async(
+                move |reply| {
+                    assert_eq!(reply.errno(), libc::EIO);
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    panic!("reply callback panic")
+                },
+                1_000_000,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while replies.load(Ordering::SeqCst) == 0 {
+            pump(&mut server);
+            pump(&mut client);
+            assert!(Instant::now() < deadline, "error reply timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(server);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
 fn container_round_trip() {
     use bus::types::Variant;
     use std::collections::BTreeMap;
@@ -588,6 +642,8 @@ fn callback_lifetimes_on_private_bus() {
             container_round_trip();
         } else if case == "persistent" {
             persistent_object();
+        } else if case == "panics" {
+            panicking_callbacks();
         } else if case == "call-disconnect" {
             failed_call_after_disconnect(false);
         } else if case == "call-disconnect-priority" {
@@ -608,6 +664,7 @@ fn callback_lifetimes_on_private_bus() {
         "vtable-errors",
         "containers",
         "persistent",
+        "panics",
         "call-complete",
         "call-drop",
         "call-failed",

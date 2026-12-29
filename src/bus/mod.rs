@@ -107,6 +107,7 @@ use std::marker::PhantomData;
 use std::mem::{forget, MaybeUninit};
 use std::ops::Deref;
 use std::os::unix::io::AsRawFd;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::result;
 use std::time::Duration;
@@ -1150,17 +1151,18 @@ where
     // SAFETY: the slot owns this callback and libsystemd holds the slot alive
     // during dispatch. Only the destroy callback reclaims the allocation.
     let m = unsafe { &*(userdata as *const F) };
-    let e = m(unsafe { MessageRef::from_ptr_mut(msg) });
+    let message = unsafe { MessageRef::from_ptr_mut(msg) };
 
-    match e {
-        Err(e) => {
+    match catch_unwind(AssertUnwindSafe(|| m(message))) {
+        Err(_) => -libc::EIO,
+        Ok(Err(e)) => {
             /* XXX: this relies on ret_error not being allocated data, otherwise we'll leak. */
             unsafe { e.move_into(ret_error) }
             /* If negative, sd_bus_reply_method_errno() is used, which should also work, but this
              * is more direct */
             0
         }
-        Ok(_) => {
+        Ok(Ok(())) => {
             /* FIXME: 0 vs positive return codes have different meaning. need to expose/chose
              * properly here */
             0
@@ -1171,7 +1173,8 @@ where
 // SAFETY: userdata is the unique allocation from Box::into_raw, and native slot
 // teardown calls this once, after unregistering its callbacks and table.
 unsafe extern "C" fn raw_destroy_userdata<F>(userdata: *mut c_void) {
-    let _: Box<F> = unsafe { Box::from_raw(userdata as *mut F) };
+    let userdata = unsafe { Box::from_raw(userdata as *mut F) };
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(userdata)));
 }
 
 // `slot` is the caller-owned reference returned by a successful registration;
