@@ -106,6 +106,19 @@ fn send_validation_matches_native() {
 }
 
 #[test]
+fn send_limits_field_count() {
+    let mut fields = vec!["A=1"; 1_000_000];
+    // libsystemd adds this field, with three iovecs, if it is missing.
+    fields[0] = "SYSLOG_IDENTIFIER=rust-systemd-test";
+    journal::send(&fields[..512]).unwrap();
+    for count in [513, fields.len()] {
+        let error = journal::send(&fields[..count]).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(error.argument(), Some("args"));
+    }
+}
+
+#[test]
 fn test_log_record() {
     let record = log::Record::builder()
         .args(format_args!("Test structured record"))
