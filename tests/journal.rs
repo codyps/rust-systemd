@@ -4,6 +4,7 @@
 mod support;
 
 use log::log;
+use std::os::unix::io::{AsFd, AsRawFd};
 use systemd::sd_journal_log;
 
 use systemd::id128;
@@ -388,6 +389,14 @@ fn fixture_boot_id() -> id128::Id128 {
         std::ffi::CStr::from_bytes_with_nul(b"11111111111111111111111111111111\0").unwrap(),
     )
     .unwrap()
+}
+
+#[test]
+fn borrowed_fd_matches_the_raw_fd() {
+    let journal = fixture_journal();
+    let raw = journal.fd().unwrap();
+    assert_eq!(journal.borrow_fd().unwrap().as_raw_fd(), raw);
+    assert_eq!(journal.as_fd().as_raw_fd(), raw);
 }
 
 #[test]
