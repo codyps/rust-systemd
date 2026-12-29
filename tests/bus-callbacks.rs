@@ -1,5 +1,6 @@
 #![cfg(feature = "bus")]
 
+use foreign_types::ForeignType;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -312,6 +313,123 @@ fn independent_connections() {
     }
 }
 
+const RUST_REFERENCE_LIMIT: usize = 1 << 20;
+
+fn reference_limit() {
+    let mut bus = bus::Bus::default_user().unwrap();
+    let message = get_id(&mut bus);
+    // Import references independently acquired by native code.
+    unsafe {
+        let imported = bus::Bus::from_ptr(libsystemd_sys::bus::sd_bus_ref(bus.as_ptr()));
+        assert_eq!(imported.as_ptr(), bus.as_ptr());
+        let imported =
+            bus::Message::from_ptr(libsystemd_sys::bus::sd_bus_message_ref(message.as_ptr()));
+        assert_eq!(imported.as_ptr(), message.as_ptr());
+    }
+    // More balanced transfers than the live limit must still leave every
+    // live slot available. Both types retain their ForeignType contract.
+    for _ in 0..=RUST_REFERENCE_LIMIT / 2 {
+        // SAFETY: Each into_ptr transfers one owned reference.
+        unsafe {
+            libsystemd_sys::bus::sd_bus_unref(bus.clone().into_ptr());
+            let raw = message.clone().into_ptr();
+            assert_eq!(raw, message.as_ptr());
+            drop(bus::Message::from_ptr(raw));
+        }
+    }
+    check_limit(bus, message);
+}
+
+#[cfg(rust_systemd_assume_checked_bus_refcounts)]
+fn check_limit(mut bus: bus::Bus, mut message: bus::Message) {
+    // Exceed the Rust limit while remaining far below native overflow, even
+    // on CI hosts whose libraries lack the upstream checks.
+    let handles = vec![message.clone(); RUST_REFERENCE_LIMIT + 1];
+    let shared = bus::Bus::default_user().unwrap();
+    assert_eq!(shared.as_ptr(), bus.as_ptr());
+    // SAFETY: Return each exported reference exactly once.
+    unsafe {
+        drop(bus::Bus::from_ptr(bus.clone().into_ptr()));
+        drop(bus::Message::from_ptr(message.clone().into_ptr()));
+    }
+    pump(&mut bus);
+    assert!(message.call(1_000_000).unwrap().sender().is_some());
+    drop(handles);
+}
+
+#[cfg(not(rust_systemd_assume_checked_bus_refcounts))]
+fn check_limit(mut bus: bus::Bus, mut message: bus::Message) {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let mut handles: Vec<_> = (2..RUST_REFERENCE_LIMIT).map(|_| bus.clone()).collect();
+
+    fn overflow<T>(result: systemd::Result<T>, operation: &str) {
+        let error = result.err().expect("reference acquisition should fail");
+        assert_eq!(error.raw_os_error(), Some(libc::EOVERFLOW));
+        assert_eq!(error.operation(), Some(operation));
+    }
+
+    fn limit_panic(f: impl FnOnce()) {
+        let error =
+            catch_unwind(AssertUnwindSafe(f)).expect_err("reference acquisition should panic");
+        assert_eq!(
+            error.downcast_ref::<&str>(),
+            Some(&"sd-bus reference limit reached")
+        );
+    }
+
+    overflow(bus::Bus::default(), "sd_bus_default");
+    overflow(bus::Bus::default_user(), "sd_bus_default_user");
+    overflow(bus::Bus::default_system(), "sd_bus_default_system");
+    overflow(bus::Bus::open_user(), "sd_bus_open_user");
+    overflow(
+        bus.new_signal("/test", "org.example.Test", "Signal"),
+        "sd_bus_message_new_signal",
+    );
+    overflow(bus.process(), "sd_bus_process");
+    overflow(bus.process_priority(0), "sd_bus_process_priority");
+    let error = message.call(1_000_000).err().unwrap();
+    let expected = bus::Error::from(std::io::Error::from_raw_os_error(libc::EOVERFLOW));
+    assert_eq!(error.name(), expected.name());
+    let detail: &str = error.message().unwrap().as_ref();
+    assert!(detail.contains("sd_bus_call"));
+
+    limit_panic(|| drop(bus.clone()));
+    limit_panic(|| drop(message.bus().to_owned()));
+    limit_panic(|| drop(message.clone()));
+    limit_panic(|| drop(message.as_ref().to_owned()));
+    limit_panic(|| unsafe {
+        let raw = libsystemd_sys::bus::sd_bus_ref(bus.as_ptr());
+        drop(bus::Bus::from_ptr(raw));
+    });
+
+    drop(handles.pop());
+    let shared = bus::Bus::default_user().unwrap();
+    assert_eq!(shared.as_ptr(), bus.as_ptr());
+    drop(shared);
+
+    // A native failure, and processing without a returned message, both
+    // release the reservation so the real method call can acquire its reply.
+    let error = message.new_method_return().err().unwrap();
+    assert_ne!(error.raw_os_error(), Some(libc::EOVERFLOW));
+    let mut independent_bus = bus::Bus::open_user().unwrap();
+    independent_bus.close();
+    drop(independent_bus);
+    pump(&mut bus);
+    let reply = message.call(1_000_000).unwrap();
+    assert!(reply.sender().is_some());
+    drop(reply);
+
+    // A forgotten clone retains its charge across both types.
+    std::mem::forget(message.clone());
+    overflow(bus::Bus::default_user(), "sd_bus_default_user");
+
+    drop(handles.pop());
+    drop(message.bus().to_owned());
+    drop(message.as_ref().to_owned());
+    assert!(bus.unique_name().is_ok());
+}
+
 fn connection_errors() {
     macro_rules! check {
         ($open:path, $native:path) => {{
@@ -452,6 +570,8 @@ fn callback_lifetimes_on_private_bus() {
     if let Ok(case) = std::env::var(CHILD_CASE) {
         if case == "connections" {
             independent_connections();
+        } else if case == "reference-limit" {
+            reference_limit();
         } else if case == "connection-errors" {
             connection_errors();
         } else if case == "flush-close" {
@@ -478,6 +598,7 @@ fn callback_lifetimes_on_private_bus() {
     let (_bus, address) = PrivateBus::start();
     for case in [
         "connections",
+        "reference-limit",
         "connection-errors",
         "flush-close",
         "machine",

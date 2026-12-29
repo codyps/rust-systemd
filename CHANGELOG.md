@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Bound native references acquired through `Bus` and `Message` to mitigate
+  reference-count overflow on older libraries ([#376](https://github.com/codyps/rust-systemd/issues/376)).
+  The [D-Bus reference limits](README.md#d-bus-reference-limits) apply to live
+  handles and cumulative `ForeignType::into_ptr()` transfers. Use `as_ptr()`
+  for borrowing. Packagers that guarantee checked native reference counts
+  at runtime can [disable both limits](README.md#packager-override-for-checked-sd-bus-reference-counts).
+
 ## [0.11.1](https://github.com/codyps/rust-systemd/compare/systemd-0.11.0...systemd-0.11.1) - 2026-10-28
 
 ### Fixed
