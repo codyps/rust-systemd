@@ -4,8 +4,6 @@ on:
   pull_request:
   push:
     branches: [main]
-  schedule:
-    - cron: '23 5 * * 1'
   workflow_dispatch:
 
 permissions:
@@ -13,7 +11,6 @@ permissions:
 
 jobs:
   arm64:
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -26,7 +23,6 @@ jobs:
       - run: cargo test --locked --workspace
 
   armv7:
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     env:
       TARGET: armv7-unknown-linux-gnueabihf
@@ -63,7 +59,6 @@ jobs:
                   test --locked --workspace --target "$TARGET" --no-fail-fast
 
   s390x:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     env:
       TARGET: s390x-unknown-linux-gnu

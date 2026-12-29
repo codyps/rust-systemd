@@ -25,9 +25,9 @@ trusted publishing, and automation setup.
 ## Architecture tests
 
 The [architecture workflow](.github/workflows/architectures.yml) runs the
-default workspace suite on native Arm64 and emulated ARMv7 for pull requests
-and pushes to `main`. A weekly run covers big-endian s390x. Select **Run
-workflow** to run all three. These jobs are independent of release validation.
+default workspace suite on native Arm64, emulated ARMv7, and emulated
+big-endian s390x for pull requests and pushes to `main`. Select **Run workflow**
+to run all three manually. These jobs are independent of release validation.
 The build workflow still checks the ARMv7 by-value ABI against C.
 
 To reproduce an emulated run on Ubuntu 24.04, use the target job's environment
