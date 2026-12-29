@@ -1508,13 +1508,12 @@ impl BusRef {
     /// [`sd_bus_process`]: https://www.freedesktop.org/software/systemd/man/sd_bus_process.html
     #[inline]
     pub fn process(&mut self) -> super::Result<Option<Option<Message>>> {
-        let mut b = MaybeUninit::uninit();
+        let mut b = ptr::null_mut();
         let r = ffi_result(
-            unsafe { ffi::bus::sd_bus_process(self.as_ptr(), b.as_mut_ptr()) },
+            unsafe { ffi::bus::sd_bus_process(self.as_ptr(), &mut b) },
             "sd_bus_process",
         )?;
         if r > 0 {
-            let b = unsafe { b.assume_init() };
             if b.is_null() {
                 Ok(Some(None))
             } else {
@@ -1533,15 +1532,12 @@ impl BusRef {
         &mut self,
         max_priority: i64,
     ) -> super::Result<Option<Option<Message>>> {
-        let mut b = MaybeUninit::uninit();
+        let mut b = ptr::null_mut();
         let r = ffi_result(
-            unsafe {
-                ffi::bus::sd_bus_process_priority(self.as_ptr(), max_priority, b.as_mut_ptr())
-            },
+            unsafe { ffi::bus::sd_bus_process_priority(self.as_ptr(), max_priority, &mut b) },
             "sd_bus_process_priority",
         )?;
         if r > 0 {
-            let b = unsafe { b.assume_init() };
             if b.is_null() {
                 Ok(Some(None))
             } else {
