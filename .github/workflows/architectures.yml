@@ -52,9 +52,15 @@ jobs:
           export SYSTEMD_LIB_DIR="$QEMU_LD_PREFIX/usr/lib/$TRIPLE"
           export RUSTFLAGS="-C link-arg=-Wl,-rpath-link,$SYSTEMD_LIB_DIR"
           export RUSTDOCFLAGS="$RUSTFLAGS"
-          cargo --config "target.$TARGET.linker='$TRIPLE-gcc'" \
-                --config "target.$TARGET.runner='$RUST_SYSTEMD_TEST_RUNNER'" \
-                test --locked --workspace --target "$TARGET" --no-fail-fast
+          # Noble's QEMU can loop on SO_PEERGROUPS when the private D-Bus
+          # daemon inherits multiple groups. Keep the runner's UID and GID.
+          sudo setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups \
+            env HOME="$HOME" PATH="$PATH" QEMU_LD_PREFIX="$QEMU_LD_PREFIX" \
+                SYSTEMD_LIB_DIR="$SYSTEMD_LIB_DIR" RUSTFLAGS="$RUSTFLAGS" \
+                RUSTDOCFLAGS="$RUSTDOCFLAGS" RUST_SYSTEMD_TEST_RUNNER="$RUST_SYSTEMD_TEST_RUNNER" \
+            cargo --config "target.$TARGET.linker='$TRIPLE-gcc'" \
+                  --config "target.$TARGET.runner='$RUST_SYSTEMD_TEST_RUNNER'" \
+                  test --locked --workspace --target "$TARGET" --no-fail-fast
 
   s390x:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
