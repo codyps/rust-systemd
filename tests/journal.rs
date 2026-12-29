@@ -1,6 +1,8 @@
 #![cfg(feature = "journal")]
 #![warn(rust_2018_idioms)]
 
+mod support;
+
 use log::log;
 use systemd::sd_journal_log;
 
@@ -128,7 +130,7 @@ fn journal_errors_are_returned() {
     const CHILD_ENV: &str = "RUST_SYSTEMD_TEST_JOURNAL_ERRORS";
     if std::env::var_os(CHILD_ENV).is_none() {
         // A fresh process isolates both the descriptor limit and libsystemd's cached journal fd.
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = support::current_test()
             .args(["--exact", "journal_errors_are_returned", "--nocapture"])
             .env(CHILD_ENV, "1")
             .output()
@@ -142,12 +144,21 @@ fn journal_errors_are_returned() {
         return;
     }
 
-    let limit = libc::rlimit {
+    // QEMU may need to open libraries during thread teardown. Lower only
+    // the soft limit and restore it before leaving the isolated child.
+    let mut original = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    // SAFETY: this changes the descriptor limit only in this isolated child process.
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    // SAFETY: original is writable and the new limit is valid for this process.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut original), 0);
+        let limit = libc::rlimit {
+            rlim_cur: 0,
+            ..original
+        };
+        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+    }
 
     let fields = &["MESSAGE=Test descriptor exhaustion"];
     let args = format_args!("Test descriptor exhaustion");
@@ -170,6 +181,12 @@ fn journal_errors_are_returned() {
     // The log facade has no Result return, so its adapter remains best-effort.
     log::Log::log(&journal::JournalLog, &record);
     log::Log::log(&logger, &record);
+
+    // SAFETY: original holds this child's previous limits.
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &original) },
+        0
+    );
 }
 
 #[test]
@@ -177,7 +194,7 @@ fn formatted_logger_install() {
     const CHILD_ENV: &str = "RUST_SYSTEMD_TEST_FORMATTED_LOGGER";
     if std::env::var_os(CHILD_ENV).is_none() {
         // Global logger installation must be isolated from the default logger test.
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = support::current_test()
             .args(["--exact", "formatted_logger_install", "--nocapture"])
             .env(CHILD_ENV, "1")
             .output()

@@ -1,5 +1,7 @@
 #![cfg(feature = "bus")]
 
+mod support;
+
 use foreign_types::ForeignType;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -620,7 +622,7 @@ fn callback_lifetimes_on_private_bus() {
         } else {
             address.as_str()
         };
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        let mut child = support::current_test()
             .args([
                 "--exact",
                 "callback_lifetimes_on_private_bus",

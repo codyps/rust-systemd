@@ -1,0 +1,67 @@
+name: Architecture tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arm64:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y libsystemd-dev dbus-daemon
+      - run: cargo test --locked --workspace
+
+  armv7:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    env:
+      TARGET: armv7-unknown-linux-gnueabihf
+      TRIPLE: arm-linux-gnueabihf
+      ARCH: armhf
+      RUST_SYSTEMD_TEST_RUNNER: qemu-arm
+    steps: &cross-test
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ env.TARGET }}
+      - name: Install cross compiler, emulator and host D-Bus daemon
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y "gcc-$TRIPLE" "libc6-dev-$ARCH-cross" qemu-user dbus-daemon
+      - name: Run workspace tests under QEMU
+        run: |
+          export QEMU_LD_PREFIX="$RUNNER_TEMP/sysroot"
+          ci/prepare-sysroot.sh "$ARCH" "$QEMU_LD_PREFIX"
+          export SYSTEMD_LIB_DIR="$QEMU_LD_PREFIX/usr/lib/$TRIPLE"
+          export RUSTFLAGS="-C link-arg=-Wl,-rpath-link,$SYSTEMD_LIB_DIR"
+          export RUSTDOCFLAGS="$RUSTFLAGS"
+          cargo --config "target.$TARGET.linker='$TRIPLE-gcc'" \
+                --config "target.$TARGET.runner='$RUST_SYSTEMD_TEST_RUNNER'" \
+                test --locked --workspace --target "$TARGET" --no-fail-fast
+
+  s390x:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    env:
+      TARGET: s390x-unknown-linux-gnu
+      TRIPLE: s390x-linux-gnu
+      ARCH: s390x
+      RUST_SYSTEMD_TEST_RUNNER: qemu-s390x
+    steps: *cross-test

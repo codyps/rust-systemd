@@ -1,8 +1,9 @@
 //! Run environment-mutating tests in fresh processes without the threaded test harness.
 
+mod support;
+
 use std::env;
 use std::os::unix::net::UnixDatagram;
-use std::process::Command;
 use std::time::Duration;
 use systemd::daemon;
 
@@ -121,7 +122,7 @@ fn main() {
     .chain(fd_names::CASES.iter().copied())
     {
         for mode in ["keep", "unset"] {
-            let output = Command::new(env::current_exe().unwrap())
+            let output = support::current_test()
                 .args(["--daemon-environment-child", case, mode])
                 .output()
                 .unwrap();
